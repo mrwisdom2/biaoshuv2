@@ -1,0 +1,60 @@
+# ============================================================
+# 智能化标书评审系统 V2.0 - Docker Compose
+# ============================================================
+# 启动: docker-compose up -d
+# 日志: docker-compose logs -f worker
+# 停止: docker-compose down
+
+version: "3.9"
+
+services:
+  # ── API 网关 ───────────────────────────────────────────
+  api:
+    build:
+      context: .
+      target: api
+    container_name: bidding-review-api
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    depends_on:
+      - qdrant
+    restart: unless-stopped
+    volumes:
+      - local_storage:/app/local_storage
+
+  # ── Worker 消费端 ──────────────────────────────────────
+  worker:
+    build:
+      context: .
+      target: worker
+    container_name: bidding-review-worker
+    env_file:
+      - .env
+    depends_on:
+      - qdrant
+    restart: unless-stopped
+    volumes:
+      - local_storage:/app/local_storage
+    # sentence-transformers 模型缓存
+    environment:
+      - TRANSFORMERS_CACHE=/app/.cache/transformers
+      - HF_HOME=/app/.cache/huggingface
+
+  # ── Qdrant 向量数据库 ─────────────────────────────────
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: bidding-review-qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  local_storage:
+    driver: local
+  qdrant_data:
+    driver: local

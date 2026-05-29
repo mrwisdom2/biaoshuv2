@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bidding-review-system"
+version = "2.0.0"
+description = "智能化标书评审系统 V2.0 - 基于 LLM 的标书/商务文件自动化评审"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Proprietary"}
+
+dependencies = [
+    # Web 框架
+    "fastapi>=0.104.0",
+    "uvicorn[standard]>=0.24.0",
+
+    # 数据库
+    "pymysql>=1.1.0",
+    "dbutils>=3.0.0",
+
+    # 向量检索
+    "qdrant-client>=1.7.0",
+    "sentence-transformers>=2.2.0",
+
+    # BM25 + 分词
+    "rank-bm25>=0.2.2",
+    "jieba>=0.42.1",
+
+    # LLM
+    "dashscope>=1.14.0",
+    "tenacity>=8.2.0",
+
+    # 文档处理
+    "python-docx>=1.1.0",
+    "lxml>=4.9.0",
+
+    # 存储
+    "oss2>=2.18.0",
+
+    # 消息队列
+    "kafka-python>=2.0.0",
+
+    # 配置
+    "pydantic-settings>=2.1.0",
+    "python-dotenv>=1.0.0",
+
+    # 工具
+    "filelock>=3.13.0",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.23.0",
+    "httpx>=0.25.0",
+    "ruff>=0.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
