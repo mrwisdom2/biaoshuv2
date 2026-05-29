@@ -1,5 +1,8 @@
-## ADDED Requirements
+# github-repository-setup Specification
 
+## Purpose
+TBD - created by archiving change init-git-and-push-github. Update Purpose after archive.
+## Requirements
 ### Requirement: Git repository initialization
 The system SHALL initialize a Git repository in the project root with a proper `.gitignore` before the first commit.
 
@@ -39,3 +42,4 @@ The system SHALL commit all tracked files and push to the GitHub remote.
 #### Scenario: Verification
 - **WHEN** push is complete
 - **THEN** `git remote -v` SHALL show the GitHub remote URL, and `git log --oneline -1` SHALL show the initial commit
+

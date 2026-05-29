@@ -62,20 +62,30 @@ class TaskStatusResponse(BaseModel):
 
 
 class SyncRulesRequest(BaseModel):
-    """规则同步请求"""
-    lib_type: str = Field(
+    """规则同步请求（批量）"""
+    lib_types: list[str] = Field(
         ...,
-        description="规则库类型: technical / business",
+        min_length=1,
+        description="规则库类型列表: technical / business / contract / v2_technical / v2_business",
     )
 
 
-class SyncRulesResponse(BaseModel):
-    """规则同步响应"""
-    status: str
+class SyncResultItem(BaseModel):
+    """单个规则库的同步结果"""
+    lib_type: str
+    status: str  # "success" / "failed" / "empty"
     message: str
     rule_count: int = 0
     qdrant_count: int = 0
     bm25_count: int = 0
+
+
+class SyncRulesResponse(BaseModel):
+    """规则同步响应（批量）"""
+    overall_status: str  # "success" / "partial" / "failed"
+    success_count: int = 0
+    failed_count: int = 0
+    results: list[SyncResultItem] = []
 
 
 # ── 路由定义 ────────────────────────────────────────────────
@@ -219,61 +229,96 @@ async def download_json_result(task_id: str):
 @router.post("/sync/rules", response_model=SyncRulesResponse)
 async def sync_rules(request: SyncRulesRequest):
     """
-    触发规则同步: MySQL → Qdrant + BM25
+    触发规则同步（批量）: MySQL → Qdrant + BM25
 
-    1. 从 MySQL 规则表全量读取
-    2. 同步到 Qdrant (向量化)
-    3. 同步到 BM25 索引 (分词)
+    1. 循环处理每个 lib_type
+    2. 对每个库：从 MySQL 读取 → 同步到 Qdrant → 同步到 BM25
+    3. 单个库失败不影响其他库，最终汇总结果
     """
-    try:
-        factory = ReviewContextFactory()
-        context = factory.create(request.lib_type)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    from app.infrastructure.vector.qdrant_client import QdrantVectorStore
+    from app.infrastructure.index.bm25_manager import BM25Manager
 
-    # 1. 从 MySQL 读取规则
-    rules = RuleDAO.get_all_rules(context.db_table)
-    rule_count = len(rules)
-    logger.info("规则同步: 从 %s 读取 %d 条规则", context.db_table, rule_count)
+    factory = ReviewContextFactory()
+    vector_store = QdrantVectorStore()
+    bm25_mgr = BM25Manager()
 
-    if not rules:
-        return SyncRulesResponse(
-            status="empty",
-            message=f"规则表 {context.db_table} 为空",
-            rule_count=0,
-        )
+    results: list[SyncResultItem] = []
+    success_count = 0
+    failed_count = 0
 
-    qdrant_count = 0
-    bm25_count = 0
+    for lib_type in request.lib_types:
+        # 验证 lib_type 合法性
+        try:
+            context = factory.create(lib_type)
+        except ValueError as e:
+            logger.error("规则同步失败: 无效的 lib_type=%s, %s", lib_type, e)
+            results.append(SyncResultItem(
+                lib_type=lib_type,
+                status="failed",
+                message=f"无效的规则库类型: {e}",
+            ))
+            failed_count += 1
+            continue
 
-    # 2. 同步到 Qdrant
-    try:
-        from app.infrastructure.vector.qdrant_client import QdrantVectorStore
-        vector_store = QdrantVectorStore()
-        qdrant_count = vector_store.sync_rules(
-            context.qdrant_collection, rules
-        )
-    except Exception as e:
-        logger.error("Qdrant 同步失败: %s", e)
+        # 1. 从 MySQL 读取规则
+        rules = RuleDAO.get_all_rules(context.db_table)
+        rule_count = len(rules)
+        logger.info("规则同步: 从 %s 读取 %d 条规则", context.db_table, rule_count)
 
-    # 3. 同步到 BM25
-    try:
-        from app.infrastructure.index.bm25_manager import BM25Manager
-        bm25_mgr = BM25Manager()
-        bm25_count = bm25_mgr.full_sync(
-            context.bm25_index_key,
-            rules,
-            context.stopwords_path,
-        )
-    except Exception as e:
-        logger.error("BM25 同步失败: %s", e)
+        if not rules:
+            results.append(SyncResultItem(
+                lib_type=lib_type,
+                status="empty",
+                message=f"规则表 {context.db_table} 为空",
+                rule_count=0,
+            ))
+            failed_count += 1
+            continue
+
+        qdrant_count = 0
+        bm25_count = 0
+
+        # 2. 同步到 Qdrant
+        try:
+            qdrant_count = vector_store.sync_rules(
+                context.qdrant_collection, rules
+            )
+        except Exception as e:
+            logger.error("Qdrant 同步失败 (lib_type=%s): %s", lib_type, e)
+
+        # 3. 同步到 BM25
+        try:
+            bm25_count = bm25_mgr.full_sync(
+                context.bm25_index_key,
+                rules,
+                context.stopwords_path,
+            )
+        except Exception as e:
+            logger.error("BM25 同步失败 (lib_type=%s): %s", lib_type, e)
+
+        results.append(SyncResultItem(
+            lib_type=lib_type,
+            status="success",
+            message=f"同步完成: {context.db_table}",
+            rule_count=rule_count,
+            qdrant_count=qdrant_count,
+            bm25_count=bm25_count,
+        ))
+        success_count += 1
+
+    # 汇总 overall_status
+    if success_count == 0:
+        overall_status = "failed"
+    elif failed_count == 0:
+        overall_status = "success"
+    else:
+        overall_status = "partial"
 
     return SyncRulesResponse(
-        status="success",
-        message=f"同步完成: {context.db_table}",
-        rule_count=rule_count,
-        qdrant_count=qdrant_count,
-        bm25_count=bm25_count,
+        overall_status=overall_status,
+        success_count=success_count,
+        failed_count=failed_count,
+        results=results,
     )
 
 
