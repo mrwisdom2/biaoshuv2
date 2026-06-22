@@ -6,7 +6,7 @@
 
 CSV 格式:
     V1: rule_content, standard_opinion, keywords, synonyms
-    V2: rule_content, standard_opinion, expected_clause, category, keywords, synonyms
+    V2: rule_content, standard_opinion, rectification_guidance, category, keywords, synonyms
 
     注意: CSV 中不含 rule_id，由脚本自动生成 (TECH-001 / BIZ-001 起)。
 
@@ -155,7 +155,7 @@ def import_v2_rules(
     导入 V2 商务评审规则到 standard_rule_v2 表
 
     CSV 列 (必须包含表头):
-        rule_content, standard_opinion, expected_clause, category, keywords, synonyms
+        rule_content, standard_opinion, rectification_guidance, category, keywords, synonyms
 
     rule_id 由脚本自动生成: BIZ-0001, BIZ-0002, ...
 
@@ -198,12 +198,12 @@ def import_v2_rules(
                     sql = """
                         INSERT INTO standard_rule_v2
                         (rule_id, rule_content, standard_opinion,
-                         expected_clause, keywords, synonyms, category)
+                         rectification_guidance, keywords, synonyms, category)
                         VALUES (%s, %s, %s, %s, %s, %s, %s)
                         ON DUPLICATE KEY UPDATE
                             rule_content = VALUES(rule_content),
                             standard_opinion = VALUES(standard_opinion),
-                            expected_clause = VALUES(expected_clause),
+                            rectification_guidance = VALUES(rectification_guidance),
                             keywords = VALUES(keywords),
                             synonyms = VALUES(synonyms),
                             category = VALUES(category)
@@ -212,7 +212,7 @@ def import_v2_rules(
                         rule_id,
                         rule_content,
                         standard_opinion,
-                        _clean(row.get("expected_clause", "")),
+                        _clean(row.get("rectification_guidance", "")),
                         _clean(row.get("keywords", "")),
                         _clean(row.get("synonyms", "")),
                         _clean(row.get("category", "")),

@@ -22,9 +22,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.core.logger import logger
-
-
 def test_encode(text: str):
     """测试单文本向量化"""
     from app.infrastructure.vector.qdrant_client import QdrantVectorStore

@@ -138,7 +138,7 @@ target_para._p.addnext(new_p._p)  # O(1) 物理指针
 
 **Payload 结构**：
 - 基础字段（始终写入）：`rule_id`, `rule_content`, `standard_opinion`, `keywords`
-- 可选字段（非空时写入）：`synonyms`, `category`, `expected_clause`, `rectification_guidance`
+- 可选字段（非空时写入）：`synonyms`, `category`, `rectification_guidance`
 
 ### BM25 操作
 
@@ -164,6 +164,18 @@ target_para._p.addnext(new_p._p)  # O(1) 物理指针
 - 签名 URL：`oss.sign_url("GET", oss_key, expires=3600)`
 
 **降级**：OSS 上传失败时，降级使用本地路径。
+
+### 外部数据库操作
+
+- 使用独立的 `ExternalConnectionPool`（`get_external_pool()`）
+- 仅用于读取，不写入外部数据库
+- 连接配置通过 `.env` 中的 `EXT_DB_*` 参数
+- 外部表名通过 `EXT_TABLE_<LIB_TYPE>` 配置
+
+**禁止**：
+- 使用本地连接池访问外部数据库
+- 在外部数据库上执行写入操作
+- 外部连接失败时影响本地核心功能
 
 ---
 
@@ -212,6 +224,7 @@ target_para._p.addnext(new_p._p)  # O(1) 物理指针
 **BizPromptStrategy（V2）**：
 - 单轨制：自动化评审
 - `standard_opinion` 实际是"错误原因分析"
+- `rectification_guidance` 实际是"期望条款/修改建议"（与 V1 统一字段名）
 - 丢弃 `violation_summary`，意见来自 `standard_opinion`
 
 ---

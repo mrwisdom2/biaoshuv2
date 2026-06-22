@@ -56,43 +56,71 @@ class JudgmentEngine:
         Returns:
             标准化的 JudgmentResult
         """
+        clause_preview = clause_text[:50].replace("\n", " ")
+        logger.info(
+            "[诊断-判决] ▶ 开始判决 | 文本预览: %s... | 候选数=%d",
+            clause_preview, len(candidates),
+        )
+
         if not candidates:
+            logger.info("[诊断-判决] ✗ 无候选规则 → is_violation=False")
             return JudgmentResult(is_violation=False, thought="无候选规则")
 
         # 1. 获取策略实例
         strategy = self._get_strategy(context.strategy_type)
+        strategy_name = type(strategy).__name__
+        logger.info("[诊断-判决]   策略: %s", strategy_name)
 
         # 2. 构建 Prompt
         system_prompt, user_prompt = strategy.build_prompt(
             clause_text, candidates
         )
 
-        # 空 user_prompt 意味着无需判决 (如关键词过滤后无匹配)
+        # 空 user_prompt 意味着策略认为无需判决
         if not user_prompt:
-            return JudgmentResult(is_violation=False, thought="关键词过滤后无匹配规则")
+            logger.warning(
+                "[诊断-判决] ✗ 策略构建 prompt 为空（候选规则未满足策略条件）"
+                " → is_violation=False | clause=%s",
+                clause_preview,
+            )
+            return JudgmentResult(is_violation=False, thought="策略构建 prompt 为空")
 
         # 3. 调用 LLM
+        logger.info("[诊断-判决]   调用 LLM...")
         try:
             raw_response = self._llm_client.call(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
             )
         except Exception as e:
-            logger.error("LLM 调用失败: %s", e)
+            logger.error("[诊断-判决] ✗ LLM 调用失败: %s", e)
             return JudgmentResult(
                 is_violation=False,
                 thought=f"LLM调用失败: {e}",
             )
 
+        logger.info(
+            "[诊断-判决]   LLM 原始回复 (%d 字): %s...",
+            len(raw_response), raw_response[:120].replace("\n", " "),
+        )
+
         # 4. 解析响应
         try:
             result = strategy.parse_response(raw_response)
         except Exception as e:
-            logger.error("响应解析失败: %s, raw=%s", e, raw_response[:200])
+            logger.error("[诊断-判决] ✗ 响应解析失败: %s, raw=%s", e, raw_response[:200])
             return JudgmentResult(
                 is_violation=False,
                 thought=f"响应解析失败: {e}",
             )
+
+        logger.info(
+            "[诊断-判决] %s is_violation=%s, matched_rule=%s, thought=%s",
+            "✓" if result.is_violation else "✗",
+            result.is_violation,
+            result.matched_rule_id,
+            result.thought[:80].replace("\n", " ") if result.thought else "(空)",
+        )
 
         # 5. 补充 matched_opinion (从候选规则中查找)
         if result.is_violation and not result.matched_opinion:

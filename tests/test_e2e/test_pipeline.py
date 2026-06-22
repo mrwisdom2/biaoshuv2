@@ -308,8 +308,8 @@ class TestAnnotationRoundtrip:
 
         # 重新加载验证
         result_doc = Document(output_path)
-        # 原文 3 段 + 1 条批注 = 至少 4 段
-        assert len(result_doc.paragraphs) >= 4
+        # Word Comment 是侧边栏批注，不增加段落数，段落数保持 3
+        assert len(result_doc.paragraphs) >= 3
 
     def test_annotate_table_cell(self, tmp_path):
         """表格单元格批注"""
@@ -379,5 +379,5 @@ class TestAnnotationRoundtrip:
         annotator.apply_annotations(doc_obj, risks, output_path)
 
         result_doc = Document(output_path)
-        # 原文 1 段 + 1 条批注 (去重后) = 2 段
-        assert len(result_doc.paragraphs) == 2
+        # Word Comment 是侧边栏批注，不增加段落数；去重后仍为 1 段
+        assert len(result_doc.paragraphs) == 1

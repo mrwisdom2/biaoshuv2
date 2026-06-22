@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+#
+# Git pre-push hook - 在推送前自动运行质量检查
+#
+# 安装方式: python scripts/install_hooks.py
+# 跳过检查: git push --no-verify
+#
+
+# 获取项目根目录（hook 位于 .git/hooks/ 下）
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+GIT_DIR="$(dirname "$HOOK_DIR")"
+PROJECT_ROOT="$(dirname "$GIT_DIR")"
+
+# 查找可用的 Python 解释器（验证实际可运行）
+PYTHON=""
+for candidate in python3 python py; do
+    if command -v "$candidate" &> /dev/null && "$candidate" --version &> /dev/null; then
+        PYTHON="$candidate"
+        break
+    fi
+done
+
+if [ -z "$PYTHON" ]; then
+    echo "[pre-push] ERROR: Python not found. Please install Python 3.10+."
+    exit 1
+fi
+
+QUALITY_CHECK="$PROJECT_ROOT/scripts/quality_check.py"
+
+if [ ! -f "$QUALITY_CHECK" ]; then
+    echo "[pre-push] WARN: quality_check.py not found at $QUALITY_CHECK"
+    echo "[pre-push] WARN: Skipping quality check. Run 'python scripts/install_hooks.py' to reinstall."
+    exit 0
+fi
+
+echo "[pre-push] Running quality check..."
+echo ""
+
+cd "$PROJECT_ROOT"
+$PYTHON scripts/quality_check.py
+EXIT_CODE=$?
+
+if [ $EXIT_CODE -ne 0 ]; then
+    echo ""
+    echo "[pre-push] Push BLOCKED: quality check failed."
+    echo "[pre-push] Fix the issues above, or use 'git push --no-verify' to skip."
+    exit 1
+fi
+
+echo "[pre-push] Quality check passed. Proceeding with push."
+exit 0

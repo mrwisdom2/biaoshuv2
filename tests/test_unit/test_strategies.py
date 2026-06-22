@@ -100,29 +100,27 @@ class TestTechPromptStrategy:
         assert len(audit) == 1
         assert len(error) == 1
 
-    # ── 关键词过滤测试 ───────────────────────────────────
+    # ── 关键词过滤已移除 (deprecated) ──────────────────────
 
-    def test_keyword_filter_match(self):
-        rules = [
-            {"payload": {"keywords": "变压器,变电设备", "synonyms": "变压器"}},
-        ]
-        filtered = self.strategy._filter_by_keywords("变压器需满足IP54", rules)
-        assert len(filtered) == 1
+    def test_build_prompt_bypasses_keyword_filter(self):
+        """关键词过滤层已移除: 关键词不匹配的规则仍应传入 build_prompt"""
+        from unittest.mock import patch
 
-    def test_keyword_filter_no_match(self):
         rules = [
-            {"payload": {"keywords": "齿轮箱", "synonyms": ""}},
+            {"payload": {
+                "rule_id": "R1",
+                "rule_content": "齿轮箱问题",
+                "standard_opinion": "齿轮箱整改",
+                "rectification_guidance": "",
+                "keywords": "齿轮箱",
+                "synonyms": "",
+            }},
         ]
-        filtered = self.strategy._filter_by_keywords("变压器需满足IP54", rules)
-        assert len(filtered) == 0
-
-    def test_keyword_filter_empty_keywords(self):
-        """无关键词的规则应该保留"""
-        rules = [
-            {"payload": {"keywords": "", "synonyms": ""}},
-        ]
-        filtered = self.strategy._filter_by_keywords("任意文本", rules)
-        assert len(filtered) == 1
+        with patch.object(
+            TechPromptStrategy, '_filter_by_keywords'
+        ) as mock_filter:
+            self.strategy.build_prompt("变压器相关问题", rules)
+            mock_filter.assert_not_called()
 
     # ── Prompt 构建测试 ──────────────────────────────────
 
@@ -150,8 +148,8 @@ class TestTechPromptStrategy:
         assert "核增" in up
         assert "锁定主体" in up
 
-    def test_build_prompt_empty_after_filter(self):
-        """关键词过滤后无匹配规则 → 空 user_prompt"""
+    def test_build_prompt_includes_rules_regardless_of_keywords(self):
+        """关键词过滤已移除: 关键词不匹配的规则仍应生成非空 prompt"""
         rules = [
             {"payload": {
                 "rule_id": "R1",
@@ -163,7 +161,9 @@ class TestTechPromptStrategy:
             }},
         ]
         sp, up = self.strategy.build_prompt("变压器相关问题", rules)
-        assert up == ""
+        # 关键词过滤已移除，规则通过 _classify_rules 分入 error_rules，生成非空 prompt
+        assert up != ""
+        assert "R1" in up
 
     # ── 响应解析测试 ─────────────────────────────────────
 
@@ -219,8 +219,10 @@ class TestBizPromptStrategy:
         assert "BIZ-001" in up
         assert "质保期" in up
 
-    def test_build_prompt_keyword_filter(self):
-        """关键词和同义词均不匹配时返回空 user_prompt"""
+    def test_build_prompt_bypasses_keyword_filter(self):
+        """关键词过滤已移除: 关键词不匹配的规则仍应生成非空 prompt"""
+        from unittest.mock import patch
+
         rules = [
             {"payload": {
                 "rule_id": "BIZ-X",
@@ -232,8 +234,14 @@ class TestBizPromptStrategy:
                 "category": "商务",
             }},
         ]
-        sp, up = self.strategy.build_prompt("质保期为5年", rules)
-        assert up == ""
+        with patch.object(
+            BizPromptStrategy, '_filter_by_keywords'
+        ) as mock_filter:
+            sp, up = self.strategy.build_prompt("质保期为5年", rules)
+            mock_filter.assert_not_called()
+        # 关键词过滤已移除，所有候选规则直接传入，prompt 非空
+        assert up != ""
+        assert "BIZ-X" in up
 
     def test_build_prompt_synonym_match(self):
         """同义词匹配时应保留规则"""

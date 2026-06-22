@@ -1,0 +1,63 @@
+# ============================================================
+# 智能化标书评审系统 V2.0 - Docker 构建排除规则
+# ============================================================
+# 仅排除与运行/测试/调试无关的文件，保留容器内可用的测试和配置
+
+# ── 版本控制 ──────────────────────────────────────────────
+.git/
+.gitattributes
+.gitignore
+
+# ── Python 缓存 ──────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+eggs/
+.eggs/
+bidding_review_system.egg-info/
+
+# ── IDE / 工具目录 ────────────────────────────────────────
+.idea/
+.vscode/
+.claude/
+.agents/
+*.code-workspace
+
+# ── 大型无关文件 ──────────────────────────────────────────
+patent_output.zip
+patent_output/
+out.txt
+
+# ── 运行时数据（启动时自动生成）────────────────────────────
+local_storage/
+localfile/
+
+# ── 规划文件 ──────────────────────────────────────────────
+openspec/
+重构/
+
+# ── Docker 自身文件（构建时不需要）─────────────────────────
+Dockerfile
+docker-compose*.yml
+.dockerignore
+
+# ── 环境 / OS ────────────────────────────────────────────
+.env.*.local
+.DS_Store
+Thumbs.db
+
+# ── 不在此列表中 = 保留在构建上下文中 ────────────────────
+# ✓ tests/, conftest.py, run_tests.py, run_e2e_test.py
+# ✓ scripts/
+# ✓ .env
+# ✓ fetch_parameters.py, runtime_parameters.json
+# ✓ *.md (根目录文档)
+# ✓ app/, main.py, worker.py, pyproject.toml, schema.sql

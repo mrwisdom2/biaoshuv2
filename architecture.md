@@ -27,7 +27,7 @@
 
 - 前端界面与用户交互
 - 用户认证与权限管理（由上游网关处理）
-- 规则内容的业务审核（由业务方通过 Excel 导入）
+- 规则内容的业务审核（由业务系统管理，通过外部数据库同步）
 - 评审结果的二次确认（结果直接输出）
 
 ## 核心模块
@@ -82,17 +82,21 @@ api/worker → orchestration → engines → infrastructure → core
 ### 规则同步流转
 
 ```
-Excel/CSV → scripts/upload_rules.py → MySQL
-                                         ↓
-POST /sync/rules → RuleDAO.get_all_rules() → QdrantVectorStore.sync_rules()
-                                           → BM25Manager.full_sync()
+数据来源:
+  Excel/CSV → scripts/upload_rules.py → MySQL
+  外部业务系统 DB → POST /rules/sync-from-external → MySQL (Replace: 清空 + 全量导入)
+
+同步到向量库:
+  POST /sync/rules → RuleDAO.get_all_rules() → QdrantVectorStore.sync_rules()
+                                             → BM25Manager.full_sync()
 ```
 
 ## 外部依赖
 
 | 服务 | 用途 | 配置项 |
 |------|------|--------|
-| MySQL | 规则存储、任务调度、文档元信息 | `db_host`, `db_port`, `db_name` |
+| MySQL (本地) | 规则存储、任务调度、文档元信息 | `db_host`, `db_port`, `db_name` |
+| MySQL (外部) | 外部业务系统规则源头（只读） | `ext_db_host`, `ext_db_port`, `ext_table_*` |
 | Qdrant | 向量检索（bge-large-zh-v1.5, 1024维） | `qdrant_host`, `qdrant_port` |
 | 阿里云 OSS | 标书源文件下载、批注结果上传 | `oss_endpoint`, `oss_bucket_name` |
 | DashScope API | LLM 判决（qwen-plus） | `llm_api_key`, `llm_model` |
@@ -122,8 +126,13 @@ class ReviewContext:
 
 ```python
 TYPE_TO_TENANT_MAP = {
-    "technical": "default",
-    "business": "v2",
+    "technical": "default",      # V1 技术评审
+    "v2_technical": "default",   # V2 技术评审
+    "zhaobiaoqian": "default",   # 招标前
+    "business": "v2",            # 商务评审
+    "v2_business": "v2",         # V2 商务评审
+    "contract": "v2",            # 合同评审
+    "zhaobiaohou": "v2",         # 招标后
 }
 ```
 

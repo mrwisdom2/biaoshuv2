@@ -69,26 +69,72 @@ class RetrievalEngine:
         Returns:
             精炼后的候选规则字典列表
         """
+        clause_id = clause.clause_id
+        clause_preview = clause.text[:60].replace("\n", " ")
+
         # Step 1: 双路混合召回
+        logger.info(
+            "[诊断-检索] ▶ 开始检索 clause=%s | 文本预览: %s...",
+            clause_id, clause_preview,
+        )
         candidates = self._retriever.retrieve(
             query_text=clause.text,
             context=context,
         )
 
         if not candidates:
+            logger.warning(
+                "[诊断-检索] ✗ 混合召回返回 0 条候选 → clause=%s 将被跳过",
+                clause_id,
+            )
             return []
+
+        logger.info(
+            "[诊断-检索]   混合召回返回 %d 条候选: %s",
+            len(candidates),
+            [c.get("rule_id", "?") for c in candidates],
+        )
 
         # Step 2: 依次通过过滤器链
         for f in self._filters:
+            filter_name = type(f).__name__
+            before_count = len(candidates)
+
+            # 记录过滤器前的关键分数
+            if filter_name == "SimilarityGateFilter" and candidates:
+                top1_score = candidates[0].get("vector_score", 0.0)
+                top1_rrf = candidates[0].get("rrf_score", 0.0)
+                logger.info(
+                    "[诊断-检索]   → %s 前: top1_vector=%.4f, top1_rrf=%.4f",
+                    filter_name, top1_score, top1_rrf,
+                )
+
             candidates = f.process(candidates, clause.text, context)
+
+            after_count = len(candidates)
+            logger.info(
+                "[诊断-检索]   → %s: %d → %d 条",
+                filter_name, before_count, after_count,
+            )
+
+            # 记录过滤器后的关键分数
+            if filter_name == "CrossEncoderFilter" and candidates:
+                for i, c in enumerate(candidates):
+                    logger.info(
+                        "[诊断-检索]     [%d] rule=%s, cross_score=%.4f",
+                        i, c.get("rule_id", "?"), c.get("cross_score", 0.0),
+                    )
 
             # 短路保护: 候选集为空立即退出
             if not candidates:
-                logger.debug(
-                    "管道短路: %s 后候选集为空 (clause=%s)",
-                    type(f).__name__,
-                    clause.clause_id,
+                logger.warning(
+                    "[诊断-检索] ✗ %s 过滤后候选集为空 → clause=%s 将被跳过",
+                    filter_name, clause_id,
                 )
                 return []
 
+        logger.info(
+            "[诊断-检索] ✓ 最终通过 %d 条候选 → clause=%s 进入判决",
+            len(candidates), clause_id,
+        )
         return candidates

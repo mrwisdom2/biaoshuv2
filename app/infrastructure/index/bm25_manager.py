@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import pickle
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
@@ -24,7 +25,10 @@ from app.core.logger import logger
 
 
 # BM25 索引缓存目录
-_INDEX_CACHE_DIR = BASE_DIR / "local_storage" / "bm25_cache"
+_INDEX_CACHE_DIR = Path("/app/bm25_cache")
+
+# Windows 使用强制锁，需要更长的超时时间
+_LOCK_TIMEOUT = 600 if sys.platform == "win32" else 300
 
 
 class BM25Manager:
@@ -87,7 +91,7 @@ class BM25Manager:
             成功索引的规则数量
         """
         lock_path = self._get_lock_path(index_key)
-        lock = FileLock(lock_path, timeout=300)
+        lock = FileLock(lock_path, timeout=_LOCK_TIMEOUT)
 
         try:
             with lock:
@@ -115,7 +119,7 @@ class BM25Manager:
             # 拼接非空文本字段用于分词 (跳过空字段避免无意义分词)
             text_parts = []
             for field in ["rule_content", "standard_opinion",
-                          "expected_clause", "keywords", "synonyms",
+                          "keywords", "synonyms",
                           "rectification_guidance"]:
                 val = (rule.get(field, "") or "").strip()
                 if val:
@@ -216,7 +220,7 @@ class BM25Manager:
                 "keywords": rule.get("keywords", ""),
             }
             # 仅写入非空的可选字段
-            for opt_field in ("rectification_guidance", "expected_clause",
+            for opt_field in ("rectification_guidance",
                                "synonyms", "category"):
                 val = (rule.get(opt_field, "") or "").strip()
                 if val:

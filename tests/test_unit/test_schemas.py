@@ -114,6 +114,22 @@ class TestRiskItem:
         assert risk.judgment.is_violation is True
         assert risk.annotation_text == "质保期不应超过3年"
 
+    def test_skip_dedup_default_false(self):
+        """RiskItem.skip_dedup 默认为 False"""
+        anchor = DocumentAnchor(anchor_type="paragraph", para_idx=0)
+        clause = Clause(clause_id="clause_0", text="文本", anchor=anchor)
+        risk = RiskItem(clause=clause, judgment=JudgmentResult())
+        assert risk.skip_dedup is False
+
+    def test_skip_dedup_set_true(self):
+        """合并产生的 RiskItem 可设置 skip_dedup=True"""
+        anchor = DocumentAnchor(anchor_type="paragraph", para_idx=0)
+        clause = Clause(clause_id="clause_0", text="文本", anchor=anchor)
+        risk = RiskItem(
+            clause=clause, judgment=JudgmentResult(), skip_dedup=True,
+        )
+        assert risk.skip_dedup is True
+
 
 class TestPipelineStats:
     """PipelineStats 管线统计测试"""
@@ -137,3 +153,36 @@ class TestPipelineStats:
         assert data["total_clauses"] == 50
         assert data["llm_judged"] == 30
         assert "llm_deviate" in data
+
+    # ── 去重统计字段拆分测试 ─────────────────────────────────
+
+    def test_dedup_merged_default(self):
+        """dedup_merged 默认为 0"""
+        stats = PipelineStats()
+        assert stats.dedup_merged == 0
+
+    def test_dedup_discarded_default(self):
+        """dedup_discarded 默认为 0"""
+        stats = PipelineStats()
+        assert stats.dedup_discarded == 0
+
+    def test_dedup_removed_computed_field(self):
+        """dedup_removed 是 computed_field，值 = dedup_merged + dedup_discarded"""
+        stats = PipelineStats(dedup_merged=3, dedup_discarded=2)
+        assert stats.dedup_removed == 5
+
+    def test_dedup_removed_zero_when_both_zero(self):
+        """两者均为 0 时 dedup_removed 也为 0"""
+        stats = PipelineStats()
+        assert stats.dedup_removed == 0
+
+    def test_dedup_fields_in_model_dump(self):
+        """model_dump 应包含 dedup_merged、dedup_discarded 和 dedup_removed"""
+        stats = PipelineStats(dedup_merged=3, dedup_discarded=2)
+        data = stats.model_dump()
+        assert "dedup_merged" in data
+        assert data["dedup_merged"] == 3
+        assert "dedup_discarded" in data
+        assert data["dedup_discarded"] == 2
+        assert "dedup_removed" in data
+        assert data["dedup_removed"] == 5

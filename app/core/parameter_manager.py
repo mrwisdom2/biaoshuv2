@@ -53,7 +53,7 @@ UPDATABLE_PARAMS: dict[str, dict[str, Any]] = {
         "group": "RetrievalConfig",
     },
     "RetrievalConfig.FINAL_TOP_K": {
-        "type": int, "default": 2, "min": 1, "max": 50,
+        "type": int, "default": 3, "min": 1, "max": 50,
         "group": "RetrievalConfig",
     },
     "RetrievalConfig.MMR_TOP_K": {
@@ -62,7 +62,7 @@ UPDATABLE_PARAMS: dict[str, dict[str, Any]] = {
     },
     # ── PipelineConfig ──
     "PipelineConfig.CHUNK_SIZE": {
-        "type": int, "default": 50, "min": 1, "max": 1000,
+        "type": int, "default": 30, "min": 1, "max": 1000,
         "group": "PipelineConfig",
     },
     "PipelineConfig.MAX_ENRICHED_LEN": {

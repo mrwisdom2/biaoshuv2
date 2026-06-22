@@ -11,9 +11,14 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
 from abc import ABC, abstractmethod
 from typing import Any
+
+# HuggingFace 镜像配置 (必须在 sentence_transformers 导入之前)
+if "HF_ENDPOINT" not in os.environ:
+    os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 
 import numpy as np
 from sentence_transformers import CrossEncoder
@@ -73,13 +78,21 @@ class SimilarityGateFilter(BaseFilter):
         top1_score = top1.get("vector_score", 0.0)
 
         if top1_score < RetrievalConfig.SIMILARITY_GATE_THRESHOLD:
-            logger.debug(
-                "门控拦截: top1_score=%.3f < threshold=%.2f",
+            logger.warning(
+                "[诊断-SimGate] ✗ 门控拦截: top1_score=%.4f < threshold=%.2f "
+                "| top1_rule=%s | 全部 %d 条候选被丢弃",
                 top1_score,
                 RetrievalConfig.SIMILARITY_GATE_THRESHOLD,
+                top1.get("rule_id", "?"),
+                len(candidates),
             )
             return []
 
+        logger.info(
+            "[诊断-SimGate] ✓ 门控通过: top1_score=%.4f >= threshold=%.2f",
+            top1_score,
+            RetrievalConfig.SIMILARITY_GATE_THRESHOLD,
+        )
         return candidates
 
 
@@ -276,11 +289,25 @@ class CrossEncoderFilter(BaseFilter):
         # 数量截断
         result = filtered[:RetrievalConfig.FINAL_TOP_K]
 
-        logger.debug(
-            "CrossEncoder 精排: %d → %d (阈值=%.2f)",
+        # 详细诊断：输出每个候选的 cross_score 和通过/失败状态
+        for c in candidates:
+            rule_id = c.get("rule_id", "?")
+            score = c.get("cross_score", 0.0)
+            passed = score >= RetrievalConfig.CROSS_ENCODER_THRESHOLD
+            logger.info(
+                "[诊断-CrossEnc]   rule=%s, cross_score=%.4f %s (阈值=%.2f)",
+                rule_id, score,
+                "✓通过" if passed else "✗拦截",
+                RetrievalConfig.CROSS_ENCODER_THRESHOLD,
+            )
+
+        logger.info(
+            "[诊断-CrossEnc] %s %d → %d (阈值=%.2f, FINAL_TOP_K=%d)",
+            "✓" if result else "✗",
             len(candidates),
             len(result),
             RetrievalConfig.CROSS_ENCODER_THRESHOLD,
+            RetrievalConfig.FINAL_TOP_K,
         )
         return result
 

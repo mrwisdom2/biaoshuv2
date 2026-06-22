@@ -2,14 +2,16 @@
 单元测试: app/engines/retrieval/filters.py
 
 测试所有过滤器 (不依赖 Cross-Encoder 模型)。
-覆盖: SimilarityGateFilter, MMRFilter, OpinionDeduplicator。
+覆盖: SimilarityGateFilter, MMRFilter, CrossEncoderFilter (mock), OpinionDeduplicator。
 """
 
 import pytest
+from unittest.mock import patch, MagicMock
 
 from app.engines.retrieval.filters import (
     SimilarityGateFilter,
     MMRFilter,
+    CrossEncoderFilter,
     OpinionDeduplicator,
     BaseFilter,
 )
@@ -176,3 +178,71 @@ class TestOpinionDeduplicator:
         assert len(result) == 2
         assert result[0]["rule_id"] == "R1"
         assert result[1]["rule_id"] == "R2"
+
+
+class TestCrossEncoderFilter:
+    """CrossEncoder 精排过滤器测试 (mock 模型)"""
+
+    def setup_method(self):
+        from app.core.context import ReviewContextFactory
+        self.ctx = ReviewContextFactory().create("technical")
+
+    def _make_candidates(self, count: int) -> list[dict]:
+        return [
+            {
+                "rule_id": f"R{i}",
+                "vector_score": 0.8,
+                "payload": {
+                    "rule_content": f"规则内容{i}",
+                    "standard_opinion": f"标准意见{i}",
+                    "keywords": f"关键词{i}",
+                    "synonyms": "",
+                },
+            }
+            for i in range(count)
+        ]
+
+    def test_final_top_k_truncation(self):
+        """FINAL_TOP_K=3: 超过3条通过阈值时只保留前3条"""
+        f = CrossEncoderFilter()
+        candidates = self._make_candidates(5)
+
+        # Mock 模型: 返回高分 (sigmoid 后 > 0.65) 给所有候选
+        mock_model = MagicMock()
+        # logit 值 1.5 经 sigmoid ≈ 0.818，远超阈值 0.65
+        mock_model.predict.return_value = [1.5, 1.4, 1.3, 1.2, 1.1]
+
+        with patch.object(CrossEncoderFilter, '_ensure_model', return_value=mock_model):
+            result = f.process(candidates, "测试条款", self.ctx)
+
+        assert len(result) == 3
+        # 应按 cross_score 降序排列，取前3
+        assert result[0]["rule_id"] == "R0"
+        assert result[1]["rule_id"] == "R1"
+        assert result[2]["rule_id"] == "R2"
+
+    def test_fewer_than_top_k_passthrough(self):
+        """通过阈值不足 FINAL_TOP_K 条时，保留全部通过的候选"""
+        f = CrossEncoderFilter()
+        candidates = self._make_candidates(5)
+
+        # 仅前2条通过阈值 (logit 1.5 → sigmoid ≈ 0.818)
+        # 后3条不通过 (logit -2.0 → sigmoid ≈ 0.119)
+        mock_model = MagicMock()
+        mock_model.predict.return_value = [1.5, 1.4, -2.0, -2.0, -2.0]
+
+        with patch.object(CrossEncoderFilter, '_ensure_model', return_value=mock_model):
+            result = f.process(candidates, "测试条款", self.ctx)
+
+        assert len(result) == 2
+
+    def test_empty_candidates(self):
+        """空候选列表应返回空"""
+        f = CrossEncoderFilter()
+        result = f.process([], "测试", self.ctx)
+        assert result == []
+
+    def test_final_top_k_default_is_3(self):
+        """验证 FINAL_TOP_K 默认值为 3"""
+        from app.core.constants import RetrievalConfig
+        assert RetrievalConfig.FINAL_TOP_K == 3

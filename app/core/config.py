@@ -35,10 +35,10 @@ class Settings(BaseSettings):
     db_password: str = ""
     db_name: str = "windey_bid_center"
     db_port: int = 3306
-    db_pool_max_connections: int = 20
+    db_pool_max_connections: int = 40
 
     # ── 阿里云 OSS ───────────────────────────────────────────
-    oss_endpoint: str = "https://oss-cn-hangzhou.aliyuncs.com"
+    oss_endpoint: str = "http://oss-cn-hangzhou.aliyuncs.com"
     oss_bucket_name: str = ""
     aliyun_ak_id: str = ""
     aliyun_ak_secret: str = ""
@@ -51,11 +51,11 @@ class Settings(BaseSettings):
     llm_model: str = "qwen-plus"
     llm_model_flash: str = "qwen-flash"
     llm_api_url: str = "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation"
-    llm_concurrency_limit: int = 20
+    llm_concurrency_limit: int = 40
     llm_request_timeout: int = 60
 
     # ── Qdrant 向量数据库 ────────────────────────────────────
-    qdrant_host: str = "localhost"
+    qdrant_host: str = "qdrant.platform"
     qdrant_port: int = 6333
     qdrant_api_key: str = ""
     qdrant_https: bool = False
@@ -64,14 +64,35 @@ class Settings(BaseSettings):
     qdrant_embedding_dim: int = 1024
     qdrant_embedding_device: str = "cpu"
 
+    # ── Redis (任务即时通知) ─────────────────────────────────
+    redis_host: str = "redis-7.platform"
+    redis_port: int = 6379
+    redis_password: str = ""
+    redis_channel: str = "task_notifications"
+    redis_queue_key: str = "rule_task_queue"  # 规则任务队列 (Redis List)
+
     # ── Kafka ────────────────────────────────────────────────
-    kafka_bootstrap_servers: str = "localhost:9092"
+    kafka_bootstrap_servers: str = "10.220.100.26:9092"
     kafka_topic_review_events: str = "topic_review_events"
-    kafka_enable: bool = False
+    kafka_enable: bool = True
+
+    # ── 外部业务数据库 ────────────────────────────────────────
+    ext_db_host: str = ""
+    ext_db_port: int = 3306
+    ext_db_user: str = ""
+    ext_db_password: str = ""
+    ext_db_name: str = ""
+    # 按 lib_type 映射的外部表名 (表名由业务系统确定后填入)
+    ext_table_technical: str = ""
+    ext_table_business: str = ""
 
     # ── Worker ───────────────────────────────────────────────
+    worker_host: str = "worker.platform"
+    worker_http_port: int = 8002
     worker_polling_interval: int = 5
     worker_max_concurrent: int = 1
+    worker_threads: int = 16
+    worker_heartbeat_timeout: int = 300  # 秒，存活探针超时
 
 
 def get_settings() -> Settings:

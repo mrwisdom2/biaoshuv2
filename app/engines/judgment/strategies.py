@@ -134,11 +134,7 @@ class TechPromptStrategy(BasePromptStrategy):
         # 1. 分类规则
         audit_rules, error_rules = self._classify_rules(candidates)
 
-        # 2. 关键词前置过滤
-        audit_rules = self._filter_by_keywords(clause_text, audit_rules)
-        error_rules = self._filter_by_keywords(clause_text, error_rules)
-
-        # 3. 路由到对应子 Prompt
+        # 2. 路由到对应子 Prompt (关键词过滤已移除)
         if audit_rules and error_rules:
             # 混合规则: 优先处理核增规则
             self._route = "audit"
@@ -207,12 +203,13 @@ class TechPromptStrategy(BasePromptStrategy):
 
         return audit_rules, error_rules
 
+    # @deprecated: 关键词过滤层已移除，保留用于回滚
     @staticmethod
     def _filter_by_keywords(
         clause_text: str,
         rules: list[dict[str, Any]],
     ) -> list[dict]:
-        """利用关键词和同义词对规则进行前置硬过滤"""
+        """利用关键词和同义词对规则进行前置硬过滤 (DEPRECATED)"""
         filtered = []
         for rule in rules:
             payload = rule.get("payload", rule)
@@ -371,12 +368,10 @@ class BizPromptStrategy(BasePromptStrategy):
         candidates: list[dict[str, Any]],
     ) -> tuple[str, str]:
         """V2 主入口: 构建自动化评审 Prompt"""
-        # 关键词前置过滤
-        filtered = self._filter_by_keywords(clause_text, candidates)
-        if not filtered:
+        if not candidates:
             return self.SYSTEM_PROMPT, ""
 
-        rules_str = self._format_rules(filtered)
+        rules_str = self._format_rules(candidates)
 
         user_prompt = f"""请严格根据以下【审查规则】，对标书中截取的【待审原文片段】进行风险判定。
 
@@ -421,12 +416,13 @@ class BizPromptStrategy(BasePromptStrategy):
             # 注意: 丢弃 violation_summary，最终意见来自 standard_opinion
         )
 
+    # @deprecated: 关键词过滤层已移除，保留用于回滚
     @staticmethod
     def _filter_by_keywords(
         clause_text: str,
         rules: list[dict[str, Any]],
     ) -> list[dict]:
-        """利用关键词和同义词对规则进行前置硬过滤"""
+        """利用关键词和同义词对规则进行前置硬过滤 (DEPRECATED)"""
         filtered = []
         for rule in rules:
             payload = rule.get("payload", rule)
@@ -450,10 +446,10 @@ class BizPromptStrategy(BasePromptStrategy):
         格式化规则池 (V2 列表式)
 
         字段语义:
-            rule_content      → 历史错误 (业主苛刻条款示例)
-            standard_opinion  → 错误原因分析 (解释该条款为何构成风险)
-            expected_clause   → 期望条款/修改建议
-            category          → 系统分类 (可为空，非判断依据)
+            rule_content             → 历史错误 (业主苛刻条款示例)
+            standard_opinion         → 错误原因分析 (解释该条款为何构成风险)
+            rectification_guidance   → 期望条款/修改建议 (统一字段)
+            category                 → 系统分类 (可为空，非判断依据)
         """
         formatted = []
         for i, rule in enumerate(rules, 1):
@@ -462,7 +458,7 @@ class BizPromptStrategy(BasePromptStrategy):
             category = (payload.get("category", "") or "").strip()
             historical_error = (payload.get("rule_content", "") or "").strip()
             error_analysis = (payload.get("standard_opinion", "") or "").strip()
-            expected_clause = (payload.get("expected_clause", "") or "").strip()
+            rectification_guidance = (payload.get("rectification_guidance", "") or "").strip()
 
             category_line = f"\n- 适用系统分类: {category}" if category else ""
 
@@ -470,7 +466,7 @@ class BizPromptStrategy(BasePromptStrategy):
 - 规则ID: {rule_id}{category_line}
 - 历史错误（业主苛刻条款示例）: {historical_error}
 - 错误原因分析: {error_analysis}
-- 期望条款/修改建议: {expected_clause}"""
+- 期望条款/修改建议: {rectification_guidance}"""
             formatted.append(item)
 
         return "\n\n".join(formatted)

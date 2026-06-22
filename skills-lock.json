@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "skills": {
+    "superpowers-lab": {
+      "source": "sickn33/antigravity-awesome-skills",
+      "sourceType": "github",
+      "skillPath": "skills/superpowers-lab/SKILL.md",
+      "computedHash": "f2f898072283cc8933aa0b07700c81434cc99e41ae50c4f2583c8dcff9fd5488"
+    }
+  }
+}

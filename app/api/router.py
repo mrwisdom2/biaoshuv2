@@ -12,13 +12,16 @@ API 路由模块 (FastAPI)
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
+import threading
 import uuid
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import BASE_DIR, get_settings
 from app.core.context import ReviewContextFactory
@@ -27,9 +30,23 @@ from app.core.parameter_manager import (
     ParameterValidationError,
     get_parameter_manager,
 )
+from app.core.schemas import ExpectedFinding
+from app.core.task_queue import TaskQueueService
 from app.infrastructure.db.dao import DocumentDAO, ReviewTaskDAO, RuleDAO
+from app.infrastructure.messaging.redis_manager import RedisManager
 
 router = APIRouter(prefix="/api/v1", tags=["review"])
+
+# 全局 TaskQueueService 单例 (懒初始化)
+_task_queue_service: Optional[TaskQueueService] = None
+
+
+def _get_task_queue() -> TaskQueueService:
+    """获取或初始化 TaskQueueService 单例"""
+    global _task_queue_service
+    if _task_queue_service is None:
+        _task_queue_service = TaskQueueService(RedisManager())
+    return _task_queue_service
 
 
 # ── 请求/响应模型 ──────────────────────────────────────────
@@ -70,6 +87,25 @@ class SyncRulesRequest(BaseModel):
     )
 
 
+class FullSyncRequest(BaseModel):
+    """从外部数据库全量更新规则请求"""
+    lib_type: str = Field(
+        ...,
+        description="规则库类型: technical / business / contract / v2_technical / v2_business",
+    )
+
+
+class FullSyncResponse(BaseModel):
+    """从外部数据库全量更新规则响应"""
+    lib_type: str
+    status: str  # "success" / "failed"
+    message: str
+    external_count: int = 0
+    local_count: int = 0
+    qdrant_count: int = 0
+    bm25_count: int = 0
+
+
 class SyncResultItem(BaseModel):
     """单个规则库的同步结果"""
     lib_type: str
@@ -88,7 +124,100 @@ class SyncRulesResponse(BaseModel):
     results: list[SyncResultItem] = []
 
 
+class RuleQueryItem(BaseModel):
+    """规则查询响应 — 单条规则"""
+    rule_id: str
+    category: str
+    rule_content: str
+    standard_opinion: str
+    rectification_guidance: str
+
+
+class RuleQueryResponse(BaseModel):
+    """规则查询响应"""
+    lib_type: str
+    count: int
+    rules: list[RuleQueryItem] = []
+
+
+# ── 异步任务响应模型 ──────────────────────────────────────────
+
+
+class AsyncResponse(BaseModel):
+    """异步操作统一响应"""
+    task_id: str
+    status: str = "pending"
+    message: str = ""
+
+
+class AsyncTaskStatusResponse(BaseModel):
+    """异步任务状态查询响应"""
+    task_id: str
+    task_type: str = ""
+    status: str = ""
+    progress: int = 0
+    total: int = 0
+    progress_percent: float = 0.0
+    result: Optional[dict] = None
+    error_message: Optional[str] = None
+
+
+class AsyncTaskListResponse(BaseModel):
+    """异步任务列表响应"""
+    tasks: list[AsyncTaskStatusResponse] = []
+    total: int = 0
+
+
 # ── 路由定义 ────────────────────────────────────────────────
+
+
+@router.get("/rules/query", response_model=RuleQueryResponse)
+async def query_rules(
+    lib_type: str = Query(..., description="规则库类型: technical / business / contract / v2_technical / v2_business"),
+    rule_id: Optional[str] = Query(None, description="规则 ID (可选, 不提供则返回全部)"),
+):
+    """
+    查询规则信息
+
+    1. 校验 lib_type 合法性
+    2. 如果提供 rule_id，返回单条规则
+    3. 如果未提供 rule_id，返回该库所有活跃规则
+    4. 仅返回统一字段: rule_id, category, rule_content, standard_opinion, rectification_guidance
+    """
+    # 校验 lib_type
+    try:
+        factory = ReviewContextFactory()
+        context = factory.create(lib_type)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    if rule_id:
+        # 查询单条规则
+        rule = RuleDAO.get_rule_by_rule_id(context.db_table, rule_id)
+        if rule is None:
+            raise HTTPException(status_code=404, detail=f"规则不存在: {rule_id}")
+        rules = [rule]
+    else:
+        # 查询全部活跃规则
+        rules = RuleDAO.get_all_rules(context.db_table)
+
+    # 仅提取统一字段
+    items = [
+        RuleQueryItem(
+            rule_id=r.get("rule_id", ""),
+            category=r.get("category", ""),
+            rule_content=r.get("rule_content", ""),
+            standard_opinion=r.get("standard_opinion", ""),
+            rectification_guidance=r.get("rectification_guidance", ""),
+        )
+        for r in rules
+    ]
+
+    return RuleQueryResponse(
+        lib_type=lib_type,
+        count=len(items),
+        rules=items,
+    )
 
 
 @router.post("/review/submit", response_model=SubmitReviewResponse)
@@ -124,6 +253,32 @@ async def submit_review(request: SubmitReviewRequest):
             status_code=500,
             detail=f"任务创建失败: {e}",
         )
+
+    # HTTP 直连 Worker 分发任务 (fire-and-forget)
+    try:
+        import urllib.request
+        import urllib.error
+        settings = get_settings()
+        worker_url = (
+            f"http://{settings.worker_host}:{settings.worker_http_port}"
+            f"/tasks/dispatch"
+        )
+        payload = json.dumps({"task_id": task_id}).encode("utf-8")
+        req = urllib.request.Request(
+            worker_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            logger.info("Worker 任务分发成功: task_id=%s, status=%d", task_id, resp.status)
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            logger.warning("Worker 繁忙拒绝: task_id=%s (任务留在 MySQL pending)", task_id)
+        else:
+            logger.warning("Worker HTTP 错误: task_id=%s, status=%d, error=%s", task_id, e.code, e)
+    except Exception as e:
+        logger.warning("Worker HTTP 分发失败 (不影响任务提交): task_id=%s, error=%s", task_id, e)
 
     return SubmitReviewResponse(
         task_id=task_id,
@@ -226,99 +381,85 @@ async def download_json_result(task_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/sync/rules", response_model=SyncRulesResponse)
+@router.post("/sync/rules", response_model=AsyncResponse)
 async def sync_rules(request: SyncRulesRequest):
     """
-    触发规则同步（批量）: MySQL → Qdrant + BM25
+    触发规则同步（批量）: 异步提交
 
-    1. 循环处理每个 lib_type
-    2. 对每个库：从 MySQL 读取 → 同步到 Qdrant → 同步到 BM25
-    3. 单个库失败不影响其他库，最终汇总结果
+    API 立即返回 task_id，实际同步由 Worker 在后台执行。
+    前端通过 GET /api/v1/tasks/{task_id}/status 轮询进度。
     """
-    from app.infrastructure.vector.qdrant_client import QdrantVectorStore
-    from app.infrastructure.index.bm25_manager import BM25Manager
-
+    # 预校验 lib_types 合法性
     factory = ReviewContextFactory()
-    vector_store = QdrantVectorStore()
-    bm25_mgr = BM25Manager()
-
-    results: list[SyncResultItem] = []
-    success_count = 0
-    failed_count = 0
-
     for lib_type in request.lib_types:
-        # 验证 lib_type 合法性
         try:
-            context = factory.create(lib_type)
+            factory.create(lib_type)
         except ValueError as e:
-            logger.error("规则同步失败: 无效的 lib_type=%s, %s", lib_type, e)
-            results.append(SyncResultItem(
-                lib_type=lib_type,
-                status="failed",
-                message=f"无效的规则库类型: {e}",
-            ))
-            failed_count += 1
-            continue
+            raise HTTPException(status_code=400, detail=f"无效的 lib_type: {lib_type}, {e}")
 
-        # 1. 从 MySQL 读取规则
-        rules = RuleDAO.get_all_rules(context.db_table)
-        rule_count = len(rules)
-        logger.info("规则同步: 从 %s 读取 %d 条规则", context.db_table, rule_count)
+    tq = _get_task_queue()
+    task_id = tq.submit_task(
+        task_type="rule_sync",
+        params={"lib_types": request.lib_types},
+        total=len(request.lib_types),
+    )
+    return AsyncResponse(
+        task_id=task_id,
+        status="pending",
+        message="Rule sync task submitted",
+    )
 
-        if not rules:
-            results.append(SyncResultItem(
-                lib_type=lib_type,
-                status="empty",
-                message=f"规则表 {context.db_table} 为空",
-                rule_count=0,
-            ))
-            failed_count += 1
-            continue
 
-        qdrant_count = 0
-        bm25_count = 0
+def _get_ext_table_name(lib_type: str) -> str:
+    """根据 lib_type 获取 .env 中配置的外部表名"""
+    settings = get_settings()
+    # 将 lib_type 映射到配置字段名
+    # 例如: technical → ext_table_technical, business → ext_table_business
+    mapping = {
+        "technical": settings.ext_table_technical,
+        "v2_technical": settings.ext_table_technical,
+        "zhaobiaoqian": settings.ext_table_technical,
+        "business": settings.ext_table_business,
+        "v2_business": settings.ext_table_business,
+        "contract": settings.ext_table_business,
+        "zhaobiaohou": settings.ext_table_business,
+    }
+    table_name = mapping.get(lib_type, "")
+    return table_name
 
-        # 2. 同步到 Qdrant
-        try:
-            qdrant_count = vector_store.sync_rules(
-                context.qdrant_collection, rules
-            )
-        except Exception as e:
-            logger.error("Qdrant 同步失败 (lib_type=%s): %s", lib_type, e)
 
-        # 3. 同步到 BM25
-        try:
-            bm25_count = bm25_mgr.full_sync(
-                context.bm25_index_key,
-                rules,
-                context.stopwords_path,
-            )
-        except Exception as e:
-            logger.error("BM25 同步失败 (lib_type=%s): %s", lib_type, e)
+@router.post("/rules/full-sync", response_model=AsyncResponse)
+async def full_sync_rules(request: FullSyncRequest):
+    """
+    从外部业务系统数据库同步规则 (Replace 策略) — 异步提交
 
-        results.append(SyncResultItem(
-            lib_type=lib_type,
-            status="success",
-            message=f"同步完成: {context.db_table}",
-            rule_count=rule_count,
-            qdrant_count=qdrant_count,
-            bm25_count=bm25_count,
-        ))
-        success_count += 1
+    API 立即返回 task_id，实际同步由 Worker 在后台执行。
+    前端通过 GET /api/v1/tasks/{task_id}/status 轮询进度。
+    """
+    # 预校验
+    try:
+        factory = ReviewContextFactory()
+        factory.create(request.lib_type)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
-    # 汇总 overall_status
-    if success_count == 0:
-        overall_status = "failed"
-    elif failed_count == 0:
-        overall_status = "success"
-    else:
-        overall_status = "partial"
+    ext_table = _get_ext_table_name(request.lib_type)
+    if not ext_table:
+        raise HTTPException(
+            status_code=400,
+            detail=f"lib_type={request.lib_type} 对应的外部表名未配置，请在 .env 中设置 EXT_TABLE_<TYPE>",
+        )
 
-    return SyncRulesResponse(
-        overall_status=overall_status,
-        success_count=success_count,
-        failed_count=failed_count,
-        results=results,
+    tq = _get_task_queue()
+    task_id = tq.submit_task(
+        task_type="rule_full_sync",
+        params={"lib_type": request.lib_type},
+        total=5,  # 5 步骤: 读取外部 → 清空本地 → 写入 → Qdrant → BM25
+    )
+    return AsyncResponse(
+        task_id=task_id,
+        status="pending",
+        message="Full sync task submitted",
     )
 
 
@@ -370,16 +511,33 @@ async def upload_file(
         logger.error("文件保存失败: %s", e)
         raise HTTPException(status_code=500, detail=f"文件保存失败: {e}")
 
-    # 4. 上传到 OSS
+    # 4. 上传到 OSS（不降级，失败直接报错）
     oss_key = f"uploads/{document_id}{suffix}"
     try:
         from app.infrastructure.storage.oss_manager import OSSManager
         oss = OSSManager()
         oss.upload(str(local_path), oss_key)
+        # 上传成功，清理本地临时文件
+        try:
+            os.remove(str(local_path))
+        except OSError as e:
+            logger.warning("上传后本地文件清理失败: %s, error=%s", local_path, e)
     except Exception as e:
-        logger.warning("OSS 上传失败 (文件已保存到本地): %s", e)
-        # 降级: 仅使用本地路径
-        oss_key = str(local_path)
+        import traceback
+        error_detail = f"{type(e).__name__}: {e}"
+        # StorageError 有 detail 属性，包含原始异常信息
+        if hasattr(e, "detail") and e.detail:
+            error_detail += f" | 原因: {e.detail}"
+        logger.error("OSS 上传失败: %s\n%s", error_detail, traceback.format_exc())
+        # 清理本地临时文件
+        try:
+            os.remove(str(local_path))
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=500,
+            detail=f"OSS 上传失败，请检查 OSS_ENDPOINT / AK / 网络连通性。错误: {error_detail}",
+        )
 
     # 5. 写入数据库
     file_type = suffix.lstrip(".")
@@ -405,11 +563,12 @@ async def upload_file(
 
 class AddRuleItem(BaseModel):
     """批量新增 — 单条规则"""
+    model_config = ConfigDict(extra="forbid")
+
     rule_id: str = Field(..., description="业务规则 ID (唯一标识)")
     rule_content: str = Field("", description="规则内容 / 历史错误示例")
     standard_opinion: str = Field("", description="标准审查意见")
-    rectification_guidance: str = Field("", description="整改指导 (V1)")
-    expected_clause: str = Field("", description="期望条款 (V2)")
+    rectification_guidance: str = Field("", description="整改指导 / 期望条款 (V1/V2 统一)")
     category: str = Field("", description="规则分类")
 
 
@@ -421,11 +580,12 @@ class BatchAddRulesRequest(BaseModel):
 
 class UpdateRuleItem(BaseModel):
     """批量更新 — 单条规则"""
+    model_config = ConfigDict(extra="forbid")
+
     rule_id: str = Field(..., description="要更新的规则 ID")
     rule_content: Optional[str] = Field(None, description="规则内容")
     standard_opinion: Optional[str] = Field(None, description="标准审查意见")
-    rectification_guidance: Optional[str] = Field(None, description="整改指导 (V1)")
-    expected_clause: Optional[str] = Field(None, description="期望条款 (V2)")
+    rectification_guidance: Optional[str] = Field(None, description="整改指导 / 期望条款 (V1/V2 统一)")
     category: Optional[str] = Field(None, description="规则分类")
 
 
@@ -436,15 +596,21 @@ class BatchUpdateRulesRequest(BaseModel):
 
 
 class BatchDeleteRulesRequest(BaseModel):
-    """批量删除规则请求"""
+    """批量删除规则请求 (软删除)"""
     lib_type: str = Field(..., description="规则库类型: zhaobiaoqian / zhaobiaohou / technical / business 等")
     rule_ids: list[str] = Field(..., description="要删除的规则 ID 列表", min_length=1)
+
+
+class HardDeleteRulesRequest(BaseModel):
+    """批量物理删除规则请求"""
+    lib_type: str = Field(..., description="规则库类型: zhaobiaoqian / zhaobiaohou / technical / business 等")
+    rule_ids: list[str] = Field(..., description="要物理删除的规则 ID 列表", min_length=1)
 
 
 class RuleResultItem(BaseModel):
     """批量操作 — 单条结果"""
     rule_id: str
-    status: str  # "success" | "failed" | "skipped"
+    status: str  # "success" | "failed" | "skipped" | "partial"
     message: str = ""
     mysql_id: Optional[int] = None
 
@@ -457,6 +623,27 @@ class BatchRuleOperationResponse(BaseModel):
     failed_count: int = 0
     results: list[RuleResultItem] = []
     bm25_synced: bool = False
+
+
+class ConsistencyCheckResponse(BaseModel):
+    """一致性检查响应"""
+    lib_type: str
+    status: str  # "consistent" | "inconsistent"
+    mysql_count: int = 0
+    qdrant_count: int = 0
+    mysql_only: list[str] = []  # MySQL 有但 Qdrant 无
+    qdrant_only: list[str] = []  # Qdrant 有但 MySQL 无
+    message: str = ""
+
+
+class ConsistencyRepairResponse(BaseModel):
+    """一致性修复响应"""
+    lib_type: str
+    status: str  # "success" | "partial" | "failed"
+    qdrant_added: int = 0
+    qdrant_deleted: int = 0
+    bm25_synced: bool = False
+    message: str = ""
 
 
 def _rebuild_bm25(context) -> int:
@@ -478,7 +665,7 @@ def _rebuild_bm25(context) -> int:
 def _extract_keywords_synonyms(
     rule_content: str,
     standard_opinion: str,
-    expected_clause: str,
+    rectification_guidance: str,
 ) -> tuple[str, str]:
     """
     调用 LLM 自动提取关键词和同义词
@@ -486,7 +673,7 @@ def _extract_keywords_synonyms(
     Args:
         rule_content: 规则内容 / 历史错误示例
         standard_opinion: 标准审查意见
-        expected_clause: 期望条款
+        rectification_guidance: 整改指导 / 期望条款
 
     Returns:
         (keywords, synonyms) 逗号分隔的字符串，失败时返回空字符串
@@ -504,7 +691,7 @@ def _extract_keywords_synonyms(
 {standard_opinion}
 
 【期望合同条款/修改后文章】：
-{expected_clause}
+{rectification_guidance}
 
 🔴【极度严格的提取纪律 - 违反将导致系统崩溃】：
 1. 纯名词/实体提取：只能提取具体的设备、系统、零部件、商务专有名词（如"违约金"、"质保期"、"不可抗力"、"预付款"）。
@@ -554,292 +741,350 @@ def _extract_keywords_synonyms(
         return "", ""
 
 
-@router.post("/rules/add", response_model=BatchRuleOperationResponse)
+@router.post("/rules/add", response_model=AsyncResponse)
 async def batch_add_rules(request: BatchAddRulesRequest):
     """
-    批量新增规则 (MySQL + Qdrant + BM25 三写)
+    批量新增规则 — 异步提交
 
-    1. 校验 lib_type
-    2. 逐条: LLM 提取关键词 → 写入 MySQL → 写入 Qdrant
-    3. 全部完成后统一重建 BM25 索引
+    API 立即返回 task_id，实际新增由 Worker 在后台执行。
     """
-    # 1. 校验 lib_type
     try:
         factory = ReviewContextFactory()
-        context = factory.create(request.lib_type)
+        factory.create(request.lib_type)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    from app.infrastructure.vector.qdrant_client import QdrantVectorStore
-    vector_store = QdrantVectorStore()
-
-    results: list[RuleResultItem] = []
-    success_count = 0
-    failed_count = 0
-
-    for item in request.rules:
-        try:
-            # 检查 rule_id 是否已存在
-            existing = RuleDAO.get_rule_by_rule_id(context.db_table, item.rule_id)
-            if existing:
-                results.append(RuleResultItem(
-                    rule_id=item.rule_id,
-                    status="skipped",
-                    message=f"规则已存在: {item.rule_id}",
-                ))
-                failed_count += 1
-                continue
-
-            # LLM 提取关键词和同义词
-            keywords, synonyms = _extract_keywords_synonyms(
-                item.rule_content,
-                item.standard_opinion,
-                item.expected_clause,
-            )
-
-            # 写入 MySQL
-            rule_dict = item.model_dump()
-            rule_dict["keywords"] = keywords
-            rule_dict["synonyms"] = synonyms
-            mysql_id = RuleDAO.insert_rule(context.db_table, rule_dict)
-
-            # 写入 Qdrant
-            try:
-                vector_store.upsert_single(
-                    collection_name=context.qdrant_collection,
-                    point_id=mysql_id,
-                    rule=rule_dict,
-                )
-            except Exception as e:
-                logger.error("Qdrant 单条写入失败: rule_id=%s, %s", item.rule_id, e)
-
-            results.append(RuleResultItem(
-                rule_id=item.rule_id,
-                status="success",
-                message="规则已新增",
-                mysql_id=mysql_id,
-            ))
-            success_count += 1
-
-        except Exception as e:
-            logger.error("规则新增失败: rule_id=%s, %s", item.rule_id, e)
-            results.append(RuleResultItem(
-                rule_id=item.rule_id,
-                status="failed",
-                message=str(e)[:200],
-            ))
-            failed_count += 1
-
-    # 统一重建 BM25 (一次即可)
-    bm25_count = _rebuild_bm25(context) if success_count > 0 else 0
-
-    overall = "success" if failed_count == 0 else ("partial" if success_count > 0 else "failed")
-    return BatchRuleOperationResponse(
-        status=overall,
-        message=f"批量新增完成: 成功 {success_count}, 失败/跳过 {failed_count}",
-        success_count=success_count,
-        failed_count=failed_count,
-        results=results,
-        bm25_synced=bm25_count > 0,
+    tq = _get_task_queue()
+    task_id = tq.submit_task(
+        task_type="rule_add",
+        params={"lib_type": request.lib_type, "rules": [item.model_dump() for item in request.rules]},
+        total=len(request.rules),
+    )
+    return AsyncResponse(
+        task_id=task_id,
+        status="pending",
+        message="Rule add task submitted",
     )
 
 
-@router.post("/rules/delete", response_model=BatchRuleOperationResponse)
+@router.post("/rules/delete", response_model=AsyncResponse)
 async def batch_delete_rules(request: BatchDeleteRulesRequest):
     """
-    批量删除规则 (MySQL 软删除 + Qdrant 删除 + BM25 重建)
+    批量删除规则 — 异步提交
 
-    1. 逐条: MySQL is_active=0 + Qdrant 删除
-    2. 全部完成后统一重建 BM25
+    API 立即返回 task_id，实际删除由 Worker 在后台执行。
     """
-    # 1. 校验 lib_type
     try:
         factory = ReviewContextFactory()
-        context = factory.create(request.lib_type)
+        factory.create(request.lib_type)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    from app.infrastructure.vector.qdrant_client import QdrantVectorStore
-    vector_store = QdrantVectorStore()
-
-    results: list[RuleResultItem] = []
-    success_count = 0
-    failed_count = 0
-
-    for rule_id in request.rule_ids:
-        try:
-            # 检查规则是否存在
-            existing = RuleDAO.get_rule_by_rule_id(context.db_table, rule_id)
-            if not existing:
-                results.append(RuleResultItem(
-                    rule_id=rule_id,
-                    status="skipped",
-                    message=f"规则不存在: {rule_id}",
-                ))
-                failed_count += 1
-                continue
-
-            # MySQL 软删除
-            RuleDAO.delete_rule(context.db_table, rule_id)
-
-            # Qdrant 删除
-            try:
-                vector_store.delete_by_rule_id(
-                    collection_name=context.qdrant_collection,
-                    rule_id=rule_id,
-                )
-            except Exception as e:
-                logger.error("Qdrant 删除失败: rule_id=%s, %s", rule_id, e)
-
-            results.append(RuleResultItem(
-                rule_id=rule_id,
-                status="success",
-                message="规则已删除",
-            ))
-            success_count += 1
-
-        except Exception as e:
-            logger.error("规则删除失败: rule_id=%s, %s", rule_id, e)
-            results.append(RuleResultItem(
-                rule_id=rule_id,
-                status="failed",
-                message=str(e)[:200],
-            ))
-            failed_count += 1
-
-    # 统一重建 BM25
-    bm25_count = _rebuild_bm25(context) if success_count > 0 else 0
-
-    overall = "success" if failed_count == 0 else ("partial" if success_count > 0 else "failed")
-    return BatchRuleOperationResponse(
-        status=overall,
-        message=f"批量删除完成: 成功 {success_count}, 失败/跳过 {failed_count}",
-        success_count=success_count,
-        failed_count=failed_count,
-        results=results,
-        bm25_synced=bm25_count > 0,
+    tq = _get_task_queue()
+    task_id = tq.submit_task(
+        task_type="rule_delete",
+        params={"lib_type": request.lib_type, "rule_ids": request.rule_ids},
+        total=len(request.rule_ids),
+    )
+    return AsyncResponse(
+        task_id=task_id,
+        status="pending",
+        message="Rule delete task submitted",
     )
 
 
-@router.post("/rules/update", response_model=BatchRuleOperationResponse)
+@router.post("/rules/hard-delete", response_model=AsyncResponse)
+async def batch_hard_delete_rules(request: HardDeleteRulesRequest):
+    """
+    批量物理删除规则 — 异步提交
+
+    API 立即返回 task_id，实际删除由 Worker 在后台执行。
+    """
+    try:
+        factory = ReviewContextFactory()
+        factory.create(request.lib_type)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    tq = _get_task_queue()
+    task_id = tq.submit_task(
+        task_type="rule_hard_delete",
+        params={"lib_type": request.lib_type, "rule_ids": request.rule_ids},
+        total=len(request.rule_ids),
+    )
+    return AsyncResponse(
+        task_id=task_id,
+        status="pending",
+        message="Rule hard delete task submitted",
+    )
+
+
+@router.post("/rules/update", response_model=AsyncResponse)
 async def batch_update_rules(request: BatchUpdateRulesRequest):
     """
-    批量更新规则 (MySQL + Qdrant 覆写 + BM25 重建)
+    批量更新规则 — 异步提交
 
-    1. 逐条: 提取更新字段 → LLM 重提取关键词(如需要) → MySQL 更新 → Qdrant 覆写
-    2. 全部完成后统一重建 BM25
+    API 立即返回 task_id，实际更新由 Worker 在后台执行。
     """
-    # 1. 校验 lib_type
     try:
         factory = ReviewContextFactory()
-        context = factory.create(request.lib_type)
+        factory.create(request.lib_type)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    from app.infrastructure.vector.qdrant_client import QdrantVectorStore
-    vector_store = QdrantVectorStore()
-
-    results: list[RuleResultItem] = []
-    success_count = 0
-    failed_count = 0
-
-    for item in request.rules:
-        try:
-            # 检查规则是否存在
-            existing = RuleDAO.get_rule_by_rule_id(context.db_table, item.rule_id)
-            if not existing:
-                results.append(RuleResultItem(
-                    rule_id=item.rule_id,
-                    status="skipped",
-                    message=f"规则不存在: {item.rule_id}",
-                ))
-                failed_count += 1
-                continue
-
-            # 提取非空更新字段
-            update_fields = {
-                k: v for k, v in item.model_dump().items()
-                if v is not None and k != "rule_id"
-            }
-            if not update_fields:
-                results.append(RuleResultItem(
-                    rule_id=item.rule_id,
-                    status="skipped",
-                    message="没有提供需要更新的字段",
-                ))
-                failed_count += 1
-                continue
-
-            # 如果更新了核心文本字段，重新提取关键词
-            need_reextract = any(
-                k in update_fields
-                for k in ("rule_content", "standard_opinion", "expected_clause")
-            )
-            if need_reextract:
-                merged_content = update_fields.get("rule_content", existing.get("rule_content", ""))
-                merged_opinion = update_fields.get("standard_opinion", existing.get("standard_opinion", ""))
-                merged_expected = update_fields.get("expected_clause", existing.get("expected_clause", ""))
-
-                keywords, synonyms = _extract_keywords_synonyms(
-                    merged_content, merged_opinion, merged_expected,
-                )
-                if keywords:
-                    update_fields["keywords"] = keywords
-                if synonyms:
-                    update_fields["synonyms"] = synonyms
-
-            # MySQL 更新
-            RuleDAO.update_rule(context.db_table, item.rule_id, update_fields)
-
-            # Qdrant 覆写
-            try:
-                point_id = vector_store.get_point_id_by_rule_id(
-                    collection_name=context.qdrant_collection,
-                    rule_id=item.rule_id,
-                )
-                full_rule = RuleDAO.get_rule_by_rule_id(context.db_table, item.rule_id)
-                if full_rule and point_id is not None:
-                    vector_store.upsert_single(
-                        collection_name=context.qdrant_collection,
-                        point_id=point_id,
-                        rule=full_rule,
-                    )
-                elif point_id is None:
-                    logger.warning(
-                        "Qdrant 中未找到 rule_id=%s 的点，跳过向量更新",
-                        item.rule_id,
-                    )
-            except Exception as e:
-                logger.error("Qdrant 更新失败: rule_id=%s, %s", item.rule_id, e)
-
-            results.append(RuleResultItem(
-                rule_id=item.rule_id,
-                status="success",
-                message="规则已更新",
-            ))
-            success_count += 1
-
-        except Exception as e:
-            logger.error("规则更新失败: rule_id=%s, %s", item.rule_id, e)
-            results.append(RuleResultItem(
-                rule_id=item.rule_id,
-                status="failed",
-                message=str(e)[:200],
-            ))
-            failed_count += 1
-
-    # 统一重建 BM25
-    bm25_count = _rebuild_bm25(context) if success_count > 0 else 0
-
-    overall = "success" if failed_count == 0 else ("partial" if success_count > 0 else "failed")
-    return BatchRuleOperationResponse(
-        status=overall,
-        message=f"批量更新完成: 成功 {success_count}, 失败/跳过 {failed_count}",
-        success_count=success_count,
-        failed_count=failed_count,
-        results=results,
-        bm25_synced=bm25_count > 0,
+    tq = _get_task_queue()
+    task_id = tq.submit_task(
+        task_type="rule_update",
+        params={"lib_type": request.lib_type, "rules": [item.model_dump() for item in request.rules]},
+        total=len(request.rules),
     )
+    return AsyncResponse(
+        task_id=task_id,
+        status="pending",
+        message="Rule update task submitted",
+    )
+
+
+# ── 诊断 API ──────────────────────────────────────────────────
+
+
+class ExpectedFindingInput(BaseModel):
+    """诊断 API — 预期检出项输入"""
+    clause_keyword: str = Field(..., description="条款关键文本片段 (用于模糊匹配)")
+    expected_rule_id: str = Field(..., description="期望匹配的规则 ID")
+    description: str = Field("", description="描述")
+
+
+class SubmitDiagnosisRequest(BaseModel):
+    """提交诊断任务请求"""
+    file_path: str = Field(..., description="本地 Word 文件路径 (.docx)")
+    lib_type: str = Field(
+        ...,
+        description="规则库类型: technical / business / contract / v2_technical / v2_business",
+    )
+    expected_findings: Optional[list[ExpectedFindingInput]] = Field(
+        None,
+        description="可选的预期检出项列表",
+    )
+
+
+class SubmitDiagnosisResponse(BaseModel):
+    """提交诊断任务响应"""
+    task_id: str
+    status: str
+    message: str
+
+
+class DiagnosisTaskState:
+    """诊断任务的内存状态跟踪 (进程内)"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._tasks: dict[str, dict] = {}
+
+    def create(self, task_id: str) -> None:
+        with self._lock:
+            self._tasks[task_id] = {"status": "processing"}
+
+    def complete(self, task_id: str, report_path: str) -> None:
+        with self._lock:
+            self._tasks[task_id] = {
+                "status": "completed",
+                "report_path": report_path,
+            }
+
+    def fail(self, task_id: str, error: str) -> None:
+        with self._lock:
+            self._tasks[task_id] = {
+                "status": "failed",
+                "error": error,
+            }
+
+    def get(self, task_id: str) -> Optional[dict]:
+        with self._lock:
+            return self._tasks.get(task_id)
+
+
+# 全局诊断任务状态跟踪
+_diagnosis_tasks = DiagnosisTaskState()
+
+
+def _run_diagnosis_task(
+    task_id: str,
+    file_path: str,
+    lib_type: str,
+    expected_findings: list[ExpectedFinding] | None,
+) -> None:
+    """后台执行诊断管线 (线程内运行)"""
+    try:
+        from app.engines.diagnosis.pipeline import DiagnosisPipeline
+        from app.engines.document.annotator import AnnotationEngine
+        from app.engines.document.parser import DocumentEngine
+        from app.engines.judgment.engine import JudgmentEngine
+        from app.engines.retrieval.retriever import HybridRetriever
+        from app.infrastructure.index.bm25_manager import BM25Manager
+        from app.infrastructure.llm.client import LLMClient
+        from app.infrastructure.vector.qdrant_client import QdrantVectorStore
+
+        # 初始化基础设施
+        llm_client = LLMClient()
+        vector_store = QdrantVectorStore()
+        bm25_manager = BM25Manager()
+        hybrid_retriever = HybridRetriever(vector_store, bm25_manager)
+
+        doc_engine = DocumentEngine()
+        judgment_engine = JudgmentEngine(llm_client)
+        annotator_engine = AnnotationEngine()
+
+        # 创建诊断管线
+        pipeline = DiagnosisPipeline(
+            doc_engine=doc_engine,
+            hybrid_retriever=hybrid_retriever,
+            judgment_engine=judgment_engine,
+            annotator_engine=annotator_engine,
+        )
+
+        # 创建上下文
+        factory = ReviewContextFactory()
+        context = factory.create(lib_type)
+
+        # 执行诊断
+        report = pipeline.execute(
+            task_id=task_id,
+            file_path=file_path,
+            context=context,
+            expected_findings=expected_findings,
+        )
+
+        # 计算报告文件路径
+        settings = get_settings()
+        output_dir = BASE_DIR / settings.local_storage_dir / "output"
+        report_path = str(output_dir / f"{task_id}_diagnosis.json")
+
+        _diagnosis_tasks.complete(task_id, report_path)
+        logger.info("[诊断 API] 诊断任务完成: task=%s", task_id)
+
+    except Exception as e:
+        logger.error("[诊断 API] 诊断任务失败: task=%s, error=%s", task_id, e)
+        _diagnosis_tasks.fail(task_id, f"{type(e).__name__}: {e}")
+
+
+@router.post("/diagnosis/submit", response_model=SubmitDiagnosisResponse)
+async def submit_diagnosis(request: SubmitDiagnosisRequest):
+    """
+    提交诊断任务
+
+    1. 验证 lib_type 合法性
+    2. 验证 file_path 文件存在
+    3. 生成 UUID task_id
+    4. 在后台线程中执行诊断管线
+    5. 返回 task_id
+    """
+    # 1. 验证 lib_type
+    try:
+        factory = ReviewContextFactory()
+        factory.create(request.lib_type)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # 2. 验证文件存在
+    if not Path(request.file_path).exists():
+        raise HTTPException(
+            status_code=400,
+            detail=f"文件不存在: {request.file_path}",
+        )
+
+    # 3. 生成任务 ID
+    task_id = str(uuid.uuid4())
+
+    # 4. 转换 expected_findings
+    expected_findings = None
+    if request.expected_findings:
+        expected_findings = [
+            ExpectedFinding(
+                clause_keyword=ef.clause_keyword,
+                expected_rule_id=ef.expected_rule_id,
+                description=ef.description,
+            )
+            for ef in request.expected_findings
+        ]
+
+    # 5. 注册任务状态并在后台线程中执行
+    _diagnosis_tasks.create(task_id)
+
+    bg_thread = threading.Thread(
+        target=_run_diagnosis_task,
+        args=(task_id, request.file_path, request.lib_type, expected_findings),
+        daemon=True,
+    )
+    bg_thread.start()
+
+    return SubmitDiagnosisResponse(
+        task_id=task_id,
+        status="processing",
+        message="诊断任务已提交，正在后台执行",
+    )
+
+
+@router.get("/diagnosis/{task_id}/report")
+async def get_diagnosis_report(task_id: str):
+    """
+    查询诊断报告
+
+    - 任务已完成: 返回完整诊断报告 JSON
+    - 任务处理中: 返回当前状态
+    - 任务失败: 返回错误信息
+    - 任务不存在: 返回 404
+    """
+    # 1. 检查内存中的任务状态
+    state = _diagnosis_tasks.get(task_id)
+
+    if state is None:
+        # 尝试从文件系统查找报告 (可能是之前的任务)
+        settings = get_settings()
+        output_dir = BASE_DIR / settings.local_storage_dir / "output"
+        report_path = output_dir / f"{task_id}_diagnosis.json"
+
+        if report_path.exists():
+            try:
+                with open(report_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"读取报告文件失败: {e}",
+                )
+
+        raise HTTPException(status_code=404, detail="诊断任务不存在")
+
+    # 2. 根据状态返回
+    status = state.get("status", "unknown")
+
+    if status == "processing":
+        return {"task_id": task_id, "status": "processing", "message": "诊断任务正在执行中"}
+
+    if status == "failed":
+        return {
+            "task_id": task_id,
+            "status": "failed",
+            "error": state.get("error", "未知错误"),
+        }
+
+    if status == "completed":
+        report_path = state.get("report_path", "")
+        if not report_path or not Path(report_path).exists():
+            raise HTTPException(status_code=404, detail="报告文件不存在")
+
+        try:
+            with open(report_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f"读取报告文件失败: {e}",
+            )
+
+    return {"task_id": task_id, "status": status}
 
 
 # ── 运行时参数管理 ──────────────────────────────────────────────
@@ -890,6 +1135,49 @@ class ResetParametersResponse(BaseModel):
     status: str
     message: str
     cleared_count: int = 0
+
+
+# ── 异步任务进度查询 ──────────────────────────────────────────
+
+
+@router.get("/tasks/{task_id}/status", response_model=AsyncTaskStatusResponse)
+async def get_task_status(task_id: str):
+    """
+    查询异步任务状态和进度
+
+    返回 task_id, task_type, status, progress, total, progress_percent,
+    以及 result (完成时) 或 error_message (失败时)。
+    """
+    tq = _get_task_queue()
+    task = tq.get_task_status(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return AsyncTaskStatusResponse(**task)
+
+
+@router.get("/tasks", response_model=AsyncTaskListResponse)
+async def list_tasks(
+    task_type: Optional[str] = Query(None, description="按任务类型过滤"),
+    status: Optional[str] = Query(None, description="按状态过滤"),
+    limit: int = Query(50, ge=1, le=200, description="每页数量"),
+    offset: int = Query(0, ge=0, description="偏移量"),
+):
+    """
+    查询异步任务列表
+
+    支持按 task_type 和 status 过滤，按 created_at 降序排列。
+    """
+    tq = _get_task_queue()
+    tasks = tq.list_tasks(
+        task_type=task_type,
+        status=status,
+        limit=limit,
+        offset=offset,
+    )
+    return AsyncTaskListResponse(
+        tasks=[AsyncTaskStatusResponse(**t) for t in tasks],
+        total=len(tasks),
+    )
 
 
 @router.get("/config/parameters", response_model=GetParametersResponse)
@@ -958,4 +1246,82 @@ async def reset_parameters():
         status="success",
         message=message,
         cleared_count=cleared,
+    )
+
+
+# ── 数据一致性检查与修复 ─────────────────────────────────────────────────────
+
+
+@router.get("/admin/consistency-check", response_model=ConsistencyCheckResponse)
+async def consistency_check(lib_type: str):
+    """
+    检查 MySQL 与 Qdrant 之间的规则一致性
+
+    对比 MySQL 全量 rule_id 集合与 Qdrant 全量 point_id 集合，
+    返回差集：MySQL-only（缺失向量）和 Qdrant-only（孤儿向量）。
+    """
+    try:
+        factory = ReviewContextFactory()
+        context = factory.create(lib_type)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    from app.infrastructure.vector.qdrant_client import QdrantVectorStore
+
+    # MySQL: 获取所有 active 规则的 rule_id
+    mysql_rules = RuleDAO.get_all_rules(context.db_table)
+    mysql_rule_ids = {str(r["rule_id"]) for r in mysql_rules}
+
+    # Qdrant: 获取所有 point 的 rule_id
+    vector_store = QdrantVectorStore()
+    qdrant_rule_ids = vector_store.get_all_rule_ids(context.qdrant_collection)
+
+    # 计算差集
+    mysql_only = sorted(mysql_rule_ids - qdrant_rule_ids)
+    qdrant_only = sorted(qdrant_rule_ids - mysql_rule_ids)
+
+    if not mysql_only and not qdrant_only:
+        status = "consistent"
+        message = f"MySQL 与 Qdrant 一致: {len(mysql_rule_ids)} 条规则"
+    else:
+        status = "inconsistent"
+        message = (
+            f"不一致: MySQL-only {len(mysql_only)} 条 (需补写 Qdrant), "
+            f"Qdrant-only {len(qdrant_only)} 条 (需删除)"
+        )
+
+    return ConsistencyCheckResponse(
+        lib_type=lib_type,
+        status=status,
+        mysql_count=len(mysql_rule_ids),
+        qdrant_count=len(qdrant_rule_ids),
+        mysql_only=mysql_only,
+        qdrant_only=qdrant_only,
+        message=message,
+    )
+
+
+@router.post("/admin/consistency-repair", response_model=AsyncResponse)
+async def consistency_repair(lib_type: str):
+    """
+    修复 MySQL 与 Qdrant 之间的规则一致性 — 异步提交
+
+    API 立即返回 task_id，实际修复由 Worker 在后台执行。
+    """
+    try:
+        factory = ReviewContextFactory()
+        factory.create(lib_type)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    tq = _get_task_queue()
+    task_id = tq.submit_task(
+        task_type="consistency_repair",
+        params={"lib_type": lib_type},
+        total=5,  # 5 步骤
+    )
+    return AsyncResponse(
+        task_id=task_id,
+        status="pending",
+        message="Consistency repair task submitted",
     )

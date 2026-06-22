@@ -232,14 +232,10 @@ class RuleDAO:
         Returns:
             MySQL 自增 id (可作为 Qdrant point ID)
         """
-        fields = ["rule_id", "rule_content", "standard_opinion", "keywords", "category"]
+        fields = ["rule_id", "rule_content", "standard_opinion", "rectification_guidance", "keywords", "category"]
         # 可选字段 (仅在值非空时写入)
         if rule.get("synonyms"):
-            fields.append("synonyms")                     # V1 + V2 共有
-        if rule.get("rectification_guidance"):
-            fields.append("rectification_guidance")       # V1 独有
-        if rule.get("expected_clause"):
-            fields.append("expected_clause")              # V2 独有
+            fields.append("synonyms")
 
         placeholders = ", ".join(["%s"] * len(fields))
         columns = ", ".join(fields)
@@ -278,7 +274,7 @@ class RuleDAO:
         # 可更新字段白名单
         allowed_fields = {
             "rule_content", "standard_opinion", "rectification_guidance",
-            "expected_clause", "keywords", "synonyms", "category",
+            "keywords", "synonyms", "category",
         }
         set_parts = []
         values = []
@@ -327,3 +323,56 @@ class RuleDAO:
         logger.info("规则已删除: table=%s, rule_id=%s, affected=%d",
                      table_name, rule_id, affected)
         return affected > 0
+
+    @staticmethod
+    def hard_delete_rule(
+        table_name: str,
+        rule_id: str,
+    ) -> bool:
+        """
+        物理删除单条规则 (DELETE FROM)
+
+        与软删除 (is_active=0) 不同，物理删除会彻底移除数据，不可恢复。
+
+        Returns:
+            是否删除了记录
+        """
+        sql = f"DELETE FROM {table_name} WHERE rule_id = %s"
+        pool = get_pool()
+        with pool.get_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(sql, (rule_id,))
+                affected = cursor.rowcount
+            conn.commit()
+
+        logger.info("规则已物理删除: table=%s, rule_id=%s, affected=%d",
+                     table_name, rule_id, affected)
+        return affected > 0
+
+
+class ExternalRuleDAO:
+    """外部业务系统数据库 — 规则数据读取"""
+
+    @staticmethod
+    def get_all_rules(table_name: str) -> list[dict[str, Any]]:
+        """
+        从外部数据库全量读取规则数据
+
+        字段名与内部表一致 (rule_id, rule_content, standard_opinion,
+        rectification_guidance, keywords, synonyms, category, is_active)，
+        无需字段映射。
+
+        Args:
+            table_name: 外部规则表名 (由 .env 配置)
+        """
+        from app.infrastructure.db.pool import get_external_pool
+
+        sql = f"SELECT * FROM {table_name}"
+        pool = get_external_pool()
+        with pool.get_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(sql)
+                rules = cursor.fetchall()
+
+        logger.info("外部规则读取: table=%s, count=%d", table_name, len(rules))
+        return rules

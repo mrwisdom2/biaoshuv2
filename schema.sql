@@ -34,8 +34,8 @@ CREATE TABLE IF NOT EXISTS `standard_rule_v2` (
     `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键',
     `rule_id` VARCHAR(100) NOT NULL COMMENT '业务规则ID',
     `rule_content` TEXT COMMENT '历史错误 (业主苛刻条款示例)',
-    `standard_opinion` TEXT COMMENT '错误原因分析 (解释该条款为何构成风险)',
-    `expected_clause` TEXT COMMENT '期望条款 / 修改建议',
+    `standard_opinion` TEXT COMMENT '标准审查意见 / 错误原因分析',
+    `rectification_guidance` TEXT COMMENT '整改指导 / 期望条款 / 修改建议 (统一字段)',
     `keywords` VARCHAR(500) DEFAULT '' COMMENT '关键词，逗号分隔',
     `synonyms` VARCHAR(500) DEFAULT '' COMMENT '同义词，逗号分隔',
     `category` VARCHAR(100) DEFAULT '' COMMENT '系统分类',
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS `standard_rule_v2` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_rule_id` (`rule_id`),
     KEY `idx_active` (`is_active`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='V2 商务/合同评审规则表';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='V2 商务/合同评审规则表 (与 V1 结构统一)';
 
 
 -- ────────────────────────────────────────────────────────────
@@ -84,6 +84,28 @@ CREATE TABLE IF NOT EXISTS `review_task` (
     KEY `idx_document_id` (`document_id`),
     KEY `idx_created_at` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='评审任务表';
+
+
+-- ────────────────────────────────────────────────────────────
+-- 异步任务表
+-- ────────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS `async_task` (
+    `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `task_id` VARCHAR(64) NOT NULL COMMENT 'UUID 任务ID',
+    `task_type` VARCHAR(32) NOT NULL COMMENT '任务类型: rule_sync/rule_full_sync/rule_add/rule_update/rule_delete/rule_hard_delete/consistency_repair',
+    `status` VARCHAR(16) NOT NULL DEFAULT 'pending' COMMENT '状态: pending/processing/completed/failed',
+    `progress` INT NOT NULL DEFAULT 0 COMMENT '已处理数量',
+    `total` INT NOT NULL DEFAULT 0 COMMENT '总数量',
+    `params` JSON COMMENT '任务参数（原始请求体）',
+    `result` JSON COMMENT '任务结果',
+    `error_message` TEXT COMMENT '失败原因',
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_task_id` (`task_id`),
+    KEY `idx_status` (`status`),
+    KEY `idx_task_type` (`task_type`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='异步任务表';
 
 
 SET FOREIGN_KEY_CHECKS = 1;

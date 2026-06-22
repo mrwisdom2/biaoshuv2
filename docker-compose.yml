@@ -1,11 +1,9 @@
 # ============================================================
 # 智能化标书评审系统 V2.0 - Docker Compose
 # ============================================================
-# 启动: docker-compose up -d
-# 日志: docker-compose logs -f worker
-# 停止: docker-compose down
-
-version: "3.9"
+# 启动: docker compose up -d
+# 日志: docker compose logs -f worker
+# 停止: docker compose down
 
 services:
   # ── API 网关 ───────────────────────────────────────────
@@ -13,38 +11,119 @@ services:
     build:
       context: .
       target: api
+    image: 10.1.26.200:31500/bidding-review/api:latest
     container_name: bidding-review-api
     ports:
       - "8000:8000"
     env_file:
       - .env
+    environment:
+      # 防止 Docker 自动注入 QDRANT_PORT=tcp://ip:port 覆盖 .env 中的整数端口值
+      - QDRANT_PORT=${QDRANT_PORT:-6333}
+      - REDIS_PORT=${REDIS_PORT:-6379}
+      - WORKER_HOST=${WORKER_HOST:-worker}
+      - WORKER_HTTP_PORT=${WORKER_HTTP_PORT:-8002}
     depends_on:
-      - qdrant
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     restart: unless-stopped
     volumes:
       - local_storage:/app/local_storage
+      - bm25_cache:/app/bm25_cache
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: "4.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
 
   # ── Worker 消费端 ──────────────────────────────────────
   worker:
     build:
       context: .
       target: worker
+    image: 10.1.26.200:31500/bidding-review/worker:latest
     container_name: bidding-review-worker
+    ports:
+      - "8002:8002"
     env_file:
       - .env
     depends_on:
-      - qdrant
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
     restart: unless-stopped
     volumes:
       - local_storage:/app/local_storage
-    # sentence-transformers 模型缓存
+      - bm25_cache:/app/bm25_cache
     environment:
       - TRANSFORMERS_CACHE=/app/.cache/transformers
       - HF_HOME=/app/.cache/huggingface
+      - HF_ENDPOINT=https://hf-mirror.com
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    healthcheck:
+      test: ["CMD", "python", "/app/scripts/worker_healthcheck.py"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    deploy:
+      resources:
+        limits:
+          memory: 16G
+          cpus: "16.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # ── Redis 消息通知 ────────────────────────────────────
+  redis:
+    image: 10.1.26.200:31500/bidding-review/redis:7-alpine
+    container_name: bidding-review-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
 
   # ── Qdrant 向量数据库 ─────────────────────────────────
   qdrant:
-    image: qdrant/qdrant:latest
+    image: 10.1.26.200:31500/qdrant:v1.9.7
     container_name: bidding-review-qdrant
     ports:
       - "6333:6333"
@@ -52,9 +131,65 @@ services:
     volumes:
       - qdrant_data:/qdrant/storage
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c 'cat < /dev/null > /dev/tcp/localhost/6333' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # ── Kafka 事件总线 (KRaft 模式) ──────────────────────
+  kafka:
+    image: bitnami/kafka:latest
+    container_name: bidding-review-kafka
+    ports:
+      - "9092:9092"
+    environment:
+      # KRaft 模式配置 (无需 Zookeeper)
+      - KAFKA_ENABLE_KRAFT=yes
+      - KAFKA_KRAFT_CLUSTER_ID=bidding-review-cluster-01
+      - KAFKA_CFG_PROCESS_ROLES=broker,controller
+      - KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
+      - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      # 网络配置
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      - KAFKA_CFG_INTER_BROKER_LISTENER_NAME=PLAINTEXT
+      # 性能配置
+      - KAFKA_CFG_NUM_PARTITIONS=3
+      - KAFKA_CFG_DEFAULT_REPLICATION_FACTOR=1
+      - KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+      - KAFKA_CFG_LOG_RETENTION_HOURS=168
+      - KAFKA_CFG_LOG_RETENTION_BYTES=1073741824
+    volumes:
+      - kafka_data:/bitnami/kafka
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
 
 volumes:
   local_storage:
     driver: local
   qdrant_data:
+    driver: local
+  redis_data:
+    driver: local
+  bm25_cache:
+    driver: local
+  kafka_data:
     driver: local

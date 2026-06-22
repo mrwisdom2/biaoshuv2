@@ -9,8 +9,20 @@ pytest 全局 fixtures
     pytest tests/test_unit/test_schemas.py -v  # 单文件详细输出
 """
 
+import importlib.metadata
 import sys
 from pathlib import Path
+
+# 修复 Windows 环境下部分 dist-info/entry_points.txt 编码非 UTF-8 的问题
+_original_read_text = importlib.metadata.PathDistribution.read_text
+
+def _safe_read_text(self, filename):
+    try:
+        return _original_read_text(self, filename)
+    except UnicodeDecodeError:
+        return self._path.joinpath(filename).read_text(encoding="latin-1")
+
+importlib.metadata.PathDistribution.read_text = _safe_read_text
 
 import pytest
 
@@ -116,3 +128,121 @@ def review_context_biz():
     from app.core.context import ReviewContextFactory
     factory = ReviewContextFactory()
     return factory.create("business")
+
+
+# ── Mock fixtures ────────────────────────────────────────────
+
+
+@pytest.fixture
+def mock_settings(monkeypatch):
+    """
+    返回预设 Settings 实例，自动 patch get_settings()。
+    测试可通过参数覆盖特定字段（使用 indirect 或直接修改返回值）。
+    """
+    from app.core.config import Settings
+
+    settings = Settings()
+
+    def _get_settings():
+        return settings
+
+    monkeypatch.setattr("app.core.config.get_settings", _get_settings)
+
+    # 同时 patch parameter_manager 路径（router.py 等通过此路径获取）
+    try:
+        monkeypatch.setattr(
+            "app.core.parameter_manager.get_parameter_manager",
+            lambda: type("MockPM", (), {"get_settings": _get_settings})(),
+        )
+    except (AttributeError, KeyError):
+        pass
+
+    return settings
+
+
+@pytest.fixture(autouse=False)
+def mock_pool(monkeypatch):
+    """
+    Mock DB 连接池，提供可控的 mock cursor。
+    每个测试重置全局单例 _pool_instance / _ext_pool_instance。
+    """
+    from unittest.mock import MagicMock
+    from contextlib import contextmanager
+
+    mock_cursor = MagicMock()
+    mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
+    mock_cursor.__exit__ = MagicMock(return_value=False)
+
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+    mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+    mock_conn.__exit__ = MagicMock(return_value=False)
+
+    @contextmanager
+    def _get_connection():
+        yield mock_conn
+
+    @contextmanager
+    def _get_transaction():
+        yield mock_conn
+
+    mock_pool_obj = MagicMock()
+    mock_pool_obj.get_connection = _get_connection
+    mock_pool_obj.get_transaction = _get_transaction
+
+    # 重置全局单例
+    import app.infrastructure.db.pool as pool_module
+    monkeypatch.setattr(pool_module, "_pool_instance", None)
+    monkeypatch.setattr(pool_module, "_ext_pool_instance", None)
+    monkeypatch.setattr(pool_module, "get_pool", lambda: mock_pool_obj)
+    monkeypatch.setattr(pool_module, "get_external_pool", lambda: mock_pool_obj)
+
+    return {"pool": mock_pool_obj, "conn": mock_conn, "cursor": mock_cursor}
+
+
+@pytest.fixture
+async def api_client(monkeypatch):
+    """
+    基于 httpx 的异步 API 测试客户端。
+    自动 mock get_settings() 和 get_pool() 等外部依赖。
+    """
+    import httpx
+    from unittest.mock import MagicMock
+    from contextlib import contextmanager
+    from app.core.config import Settings
+
+    # Mock settings
+    settings = Settings()
+    monkeypatch.setattr("app.core.config.get_settings", lambda: settings)
+    try:
+        monkeypatch.setattr(
+            "app.core.parameter_manager.get_parameter_manager",
+            lambda: type("MockPM", (), {"get_settings": lambda: settings})(),
+        )
+    except (AttributeError, KeyError):
+        pass
+
+    # Mock pool
+    mock_cursor = MagicMock()
+    mock_cursor.__enter__ = MagicMock(return_value=mock_cursor)
+    mock_cursor.__exit__ = MagicMock(return_value=False)
+    mock_conn = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+
+    @contextmanager
+    def _get_conn():
+        yield mock_conn
+
+    mock_pool_obj = MagicMock()
+    mock_pool_obj.get_connection = _get_conn
+    mock_pool_obj.get_transaction = _get_conn
+
+    import app.infrastructure.db.pool as pool_module
+    monkeypatch.setattr(pool_module, "_pool_instance", None)
+    monkeypatch.setattr(pool_module, "get_pool", lambda: mock_pool_obj)
+
+    from main import app
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client

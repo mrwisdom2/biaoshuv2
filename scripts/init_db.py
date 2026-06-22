@@ -27,7 +27,7 @@ def main():
     sql = schema_path.read_text(encoding="utf-8")
 
     # 先移除纯注释行 (以 -- 开头的整行)，再按分号拆分
-    lines = sql.split("\n")
+    lines = sql.splitlines()
     cleaned_lines = [line for line in lines if not line.strip().startswith("--")]
     cleaned_sql = "\n".join(cleaned_lines)
 

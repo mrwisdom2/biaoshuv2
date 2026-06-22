@@ -56,7 +56,7 @@ biaoshuv2/
 │   │   ├── judgment/            # LLM 判断引擎
 │   │   └── retrieval/           # 检索引擎
 │   ├── infrastructure/
-│   │   ├── db/                  # MySQL DAO
+│   │   ├── db/                  # MySQL DAO + 连接池 (本地 + 外部)
 │   │   ├── index/               # BM25 索引管理
 │   │   ├── llm/                 # LLM 客户端
 │   │   ├── messaging/           # Kafka 消息队列
@@ -65,7 +65,14 @@ biaoshuv2/
 │   └── orchestration/
 │       └── pipeline.py          # 评审流水线编排
 ├── tests/                       # 测试套件
-├── scripts/                     # 工具脚本
+├── scripts/
+│   ├── init_db.py               # 初始化数据库
+│   ├── sync_rules_cli.py        # 规则同步 CLI (MySQL → Qdrant + BM25)
+│   ├── upload_rules.py          # 从 CSV 导入规则到 MySQL
+│   ├── migrate_v2_fields.py     # V2 表字段迁移脚本
+│   ├── check_qdrant.py          # Qdrant 状态检查
+│   ├── test_bm25.py             # BM25 分词测试
+│   └── test_embedding.py        # Embedding 测试
 └── resources/                   # 停用词等资源
 ```
 
@@ -163,6 +170,12 @@ GET /api/v1/review/{task_id}/download-json # 下载 JSON 格式结果
 
 ### 规则管理
 
+#### 查询规则
+```
+GET /api/v1/rules/query?lib_type=technical&rule_id=TECH-001
+```
+按 `lib_type`（必填）和 `rule_id`（可选）查询规则信息，返回统一字段。
+
 #### 批量添加规则
 ```
 POST /api/v1/rules/add
@@ -173,15 +186,28 @@ POST /api/v1/rules/add
 POST /api/v1/rules/update
 ```
 
-#### 批量删除规则
+#### 批量删除规则（软删除）
 ```
 POST /api/v1/rules/delete
 ```
+设置 `is_active=0`，数据保留可恢复。
 
-#### 同步规则
+#### 批量物理删除规则
+```
+POST /api/v1/rules/hard-delete
+```
+执行 `DELETE FROM`，数据彻底移除不可恢复。
+
+#### 同步规则（MySQL → Qdrant + BM25）
 ```
 POST /api/v1/sync/rules
 ```
+
+#### 从外部数据库同步规则
+```
+POST /api/v1/rules/sync-from-external
+```
+从外部业务系统数据库拉取规则，采用 Replace 策略（清空本地 → 全量导入）。
 
 ### 运行时参数管理
 
@@ -249,6 +275,37 @@ pytest tests/test_api/
 pytest tests/test_unit/test_parameter_manager.py -v
 ```
 
+### 本地开发环境配置
+
+#### 安装 Git Hooks
+
+项目提供 pre-push hook，在每次 `git push` 前自动运行代码检查和单元测试，确保推送代码质量。
+
+```bash
+# 安装 hook（仅需执行一次）
+python scripts/install_hooks.py
+```
+
+安装后，每次 `git push` 会自动执行：
+1. **Ruff 代码检查** — 检查代码风格和语法问题
+2. **Pytest 单元/功能测试** — 运行 `tests/test_unit/` 和 `tests/test_functional/` 下的所有测试
+
+检查不通过时推送会被阻止。紧急情况下可跳过检查：
+
+```bash
+git push --no-verify
+```
+
+#### 手动运行质量检查
+
+```bash
+# 运行完整质量检查（ruff + pytest）
+python scripts/quality_check.py
+
+# 运行质量检查并自动修复 ruff 可修复的问题
+python scripts/quality_check.py --fix
+```
+
 ### 代码结构约定
 
 - **app/api/**：仅包含 HTTP 路由和请求/响应模型，不包含业务逻辑
@@ -287,10 +344,12 @@ docker-compose down
 
 详见 `.env.example`，关键配置包括：
 
-- `DB_HOST` / `DB_USER` / `DB_PASSWORD`：数据库连接
+- `DB_HOST` / `DB_USER` / `DB_PASSWORD`：本地数据库连接
+- `EXT_DB_HOST` / `EXT_DB_PORT` / `EXT_DB_USER` / `EXT_DB_PASSWORD`：外部业务系统数据库连接（可选）
+- `EXT_TABLE_TECHNICAL` / `EXT_TABLE_BUSINESS`：外部数据库按 lib_type 映射的表名
 - `QDRANT_HOST` / `QDRANT_PORT`：Qdrant 地址
-- `DASHSCOPE_API_KEY`：通义千问 API Key
-- `OSS_ENDPOINT` / `OSS_BUCKET`：OSS 存储配置
+- `LLM_API_KEY`：通义千问 API Key
+- `OSS_ENDPOINT` / `OSS_BUCKET_NAME`：OSS 存储配置
 - `KAFKA_BOOTSTRAP_SERVERS`：Kafka 地址（可选）
 
 ## License

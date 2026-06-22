@@ -167,7 +167,7 @@ class TestReset:
         count = pm.reset()
         assert count == 2
         assert pm.get("RetrievalConfig.MMR_LAMBDA") == 0.6
-        assert pm.get("PipelineConfig.CHUNK_SIZE") == 50
+        assert pm.get("PipelineConfig.CHUNK_SIZE") == 30
 
     def test_reset_idempotent(self):
         pm = get_parameter_manager()
@@ -202,7 +202,7 @@ class TestConstantsIntegration:
         pm.set("PipelineConfig.CHUNK_SIZE", 100)
         assert PipelineConfig.CHUNK_SIZE == 100
         pm.reset()
-        assert PipelineConfig.CHUNK_SIZE == 50
+        assert PipelineConfig.CHUNK_SIZE == 30
 
     def test_document_config_override(self):
         from app.core.constants import DocumentConfig

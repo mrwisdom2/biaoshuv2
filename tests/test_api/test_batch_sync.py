@@ -122,7 +122,9 @@ class TestBatchSyncRules:
             assert unknown_result["status"] == "failed"
             assert "无效" in unknown_result["message"]
 
-    def test_sync_all_failed(self, client):
+    @patch("app.infrastructure.index.bm25_manager.BM25Manager")
+    @patch("app.infrastructure.vector.qdrant_client.QdrantVectorStore")
+    def test_sync_all_failed(self, mock_qdrant, mock_bm25, client):
         """全部失败：所有库类型无效"""
         response = client.post(
             "/api/v1/sync/rules",
@@ -170,7 +172,9 @@ class TestBatchSyncRules:
         assert data["results"][0]["status"] == "empty"
         assert data["results"][0]["rule_count"] == 0
 
-    def test_sync_invalid_lib_type_single(self, client):
+    @patch("app.infrastructure.index.bm25_manager.BM25Manager")
+    @patch("app.infrastructure.vector.qdrant_client.QdrantVectorStore")
+    def test_sync_invalid_lib_type_single(self, mock_qdrant, mock_bm25, client):
         """单个无效库类型"""
         response = client.post(
             "/api/v1/sync/rules",

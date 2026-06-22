@@ -5,13 +5,10 @@
 包含敏感信息脱敏过滤器。
 """
 
+import io
 import logging
 import re
 import sys
-from logging.handlers import RotatingFileHandler
-from pathlib import Path
-
-from app.core.config import BASE_DIR
 
 
 # ── 脱敏过滤器 ──────────────────────────────────────────────
@@ -46,7 +43,6 @@ _DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 def setup_logger(
     name: str = "bidding_review",
     level: int = logging.INFO,
-    log_file: str | None = None,
 ) -> logging.Logger:
     """
     创建并配置一个 Logger 实例
@@ -54,7 +50,6 @@ def setup_logger(
     Args:
         name: Logger 名称
         level: 日志级别
-        log_file: 可选的日志文件路径 (相对于项目根目录)
 
     Returns:
         配置好的 Logger 实例
@@ -69,25 +64,20 @@ def setup_logger(
     formatter = logging.Formatter(_LOG_FORMAT, datefmt=_DATE_FORMAT)
     sensitive_filter = SensitiveFilter()
 
+    # Windows 控制台默认编码非 UTF-8，需包装以确保中文正确输出
+    if sys.platform == "win32":
+        try:
+            sys.stdout = io.TextIOWrapper(
+                sys.stdout.buffer, encoding="utf-8", errors="replace"
+            )
+        except (AttributeError, OSError):
+            pass  # 非标准 stdout (如 IDE 重定向)，跳过
+
     # 控制台输出
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setFormatter(formatter)
     console_handler.addFilter(sensitive_filter)
     logger.addHandler(console_handler)
-
-    # 文件输出 (可选)
-    if log_file:
-        log_path = BASE_DIR / log_file
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = RotatingFileHandler(
-            str(log_path),
-            maxBytes=10 * 1024 * 1024,  # 10MB
-            backupCount=5,
-            encoding="utf-8",
-        )
-        file_handler.setFormatter(formatter)
-        file_handler.addFilter(sensitive_filter)
-        logger.addHandler(file_handler)
 
     return logger
 

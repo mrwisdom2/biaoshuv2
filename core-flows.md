@@ -147,11 +147,11 @@
 3. 同步到 Qdrant
    QdrantVectorStore.sync_rules(collection_name, rules)
    ├── ensure_collection() — 确保 Collection 存在
-   ├── 提取文本: rule_content（fallback: standard_opinion / expected_clause）
+   ├── 提取文本: rule_content（fallback: standard_opinion / rectification_guidance）
    ├── encode(texts) — 本地 sentence-transformers 编码
    ├── 构建 points: { id, vector, payload }
    │   └── payload 基础字段: rule_id, rule_content, standard_opinion, keywords
-   │       可选字段（非空时写入）: synonyms, category, expected_clause
+   │       可选字段（非空时写入）: synonyms, category, rectification_guidance
    └── upsert(points) — 分批写入（每批 100 条）
    输出: qdrant_count
 
@@ -184,7 +184,61 @@
 
 ---
 
-## 流程三：规则增量操作（增/删/改）
+## 流程三：外部数据库同步（Replace 策略）
+
+### 概述
+
+从外部业务系统数据库拉取规则，采用 Replace 策略：先清空本地表，再全量导入。手动通过 API 触发。
+
+### 触发方式
+
+**API 触发**: `POST /api/v1/rules/sync-from-external`
+
+### 流程步骤
+
+```
+1. 校验 lib_type
+   ReviewContextFactory.create(lib_type)
+   └── 确定本地 db_table / qdrant_collection / bm25_index_key
+
+2. 获取外部表名
+   从 .env 读取 EXT_TABLE_<TYPE>（如 EXT_TABLE_TECHNICAL）
+   └── 未配置则返回 400
+
+3. 从外部数据库读取
+   ExternalRuleDAO.get_all_rules(ext_table)
+   └── 使用 ExternalConnectionPool（独立连接池）
+   输出: List[规则字典]（字段名与内部一致，无需映射）
+
+4. 清空本地表
+   DELETE FROM {local_table}
+   └── 物理清空所有数据
+
+5. 批量写入本地表
+   INSERT INTO {local_table} ...
+   └── 逐条插入
+
+6. 全量同步 Qdrant + 重建 BM25
+   QdrantVectorStore.sync_rules() + BM25Manager.full_sync()
+
+7. 返回同步结果
+   {
+     "status": "success",
+     "external_count": 120,
+     "local_count": 120,
+     "qdrant_count": 118,
+     "bm25_count": 115
+   }
+```
+
+### 降级策略
+
+- **外部数据库连接失败**: 返回 failed 状态，不影响本地数据
+- **批量写入失败**: 返回失败信息，已写入条数
+
+---
+
+## 流程四：规则增量操作（增/删/改）
 
 ### 概述
 
@@ -204,21 +258,33 @@ POST /api/v1/rules/add
 └── 返回: { mysql_id, qdrant_synced, bm25_synced }
 ```
 
-### 3.2 删除规则
+### 3.2 删除规则（软删除）
 
 ```
 POST /api/v1/rules/delete
 ├── 校验 lib_type
 ├── 检查 rule_id 是否存在（404 Not Found）
-├── MySQL: RuleDAO.delete_rule() → UPDATE is_active=0（软删除）
+├── MySQL: RuleDAO.delete_rule() → UPDATE is_active=0（软删除，数据保留）
 ├── Qdrant: QdrantVectorStore.delete_by_rule_id()
 │   ├── scroll(filter=rule_id) → 查找 point_id
 │   └── delete(points_selector=[point_id])
 ├── BM25: 从 MySQL 全量重建
-└── 返回: { qdrant_synced, bm25_synced }
+└── 返回: { results[], bm25_synced }
 ```
 
-### 3.3 更新规则
+### 3.3 物理删除规则
+
+```
+POST /api/v1/rules/hard-delete
+├── 校验 lib_type
+├── 检查 rule_id 是否存在（不存在则标记 skipped）
+├── MySQL: RuleDAO.hard_delete_rule() → DELETE FROM（数据彻底移除，不可恢复）
+├── Qdrant: QdrantVectorStore.delete_by_rule_id()
+├── BM25: 从 MySQL 全量重建
+└── 返回: { results[], bm25_synced }
+```
+
+### 3.4 更新规则
 
 ```
 POST /api/v1/rules/update
@@ -234,16 +300,28 @@ POST /api/v1/rules/update
 └── 返回: { qdrant_synced, bm25_synced }
 ```
 
+### 3.5 查询规则
+
+```
+GET /api/v1/rules/query?lib_type=technical&rule_id=TECH-001
+├── 校验 lib_type（ReviewContextFactory）
+├── IF rule_id 提供:
+│   └── RuleDAO.get_rule_by_rule_id() → 单条规则（不存在返回 404）
+├── ELSE:
+│   └── RuleDAO.get_all_rules() → 全部活跃规则
+└── 返回统一字段: rule_id, category, rule_content, standard_opinion, rectification_guidance
+```
+
 ### 三写一致性保证
 
 1. **MySQL 优先**: 先写 MySQL，再同步 Qdrant/BM25
 2. **降级容错**: Qdrant/BM25 失败不阻断 MySQL 写入
-3. **状态标识**: 响应中 `qdrant_synced` / `bm25_synced` 标识实际状态
+3. **状态标识**: 响应中 `bm25_synced` 标识实际状态
 4. **BM25 重建策略**: 单条变更后从 MySQL 活跃规则全量重建（简单可靠）
 
 ---
 
-## 流程四：Worker 任务调度
+## 流程五：Worker 任务调度
 
 ### 概述
 
@@ -294,7 +372,7 @@ POST /api/v1/rules/update
 
 ---
 
-## 流程五：检索管道
+## 流程六：检索管道
 
 ### 概述
 
@@ -349,7 +427,7 @@ POST /api/v1/rules/update
 
 ---
 
-## 流程六：批注写入
+## 流程七：批注写入
 
 ### 概述
 

@@ -26,7 +26,7 @@ class TestRetrievalConfig:
         assert RetrievalConfig.HYBRID_SEARCH_TOP_K == 20
 
     def test_final_top_k(self):
-        assert RetrievalConfig.FINAL_TOP_K == 2
+        assert RetrievalConfig.FINAL_TOP_K == 3
 
     def test_mmr_top_k(self):
         assert RetrievalConfig.MMR_TOP_K == 6
@@ -40,7 +40,7 @@ class TestPipelineConfig:
     """编排层超参数测试"""
 
     def test_chunk_size(self):
-        assert PipelineConfig.CHUNK_SIZE == 50
+        assert PipelineConfig.CHUNK_SIZE == 30
 
     def test_max_enriched_len(self):
         assert PipelineConfig.MAX_ENRICHED_LEN == 400

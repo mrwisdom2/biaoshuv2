@@ -1,0 +1,14 @@
+# Normalize line endings: text files use LF in repo, auto-convert on checkout
+* text=auto eol=lf
+
+# Explicitly mark binary files
+*.pkl binary
+*.docx binary
+*.xlsx binary
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.zip binary

@@ -47,8 +47,8 @@ class ReviewPipeline:
     Pipeline 不硬编码实例化具体的业务模型。
     """
 
-    # 并发线程数 (用于检索+判决)
-    WORKER_THREADS = 8
+    # 并发线程数 (用于检索+判决)，可通过 WORKER_THREADS 环境变量配置
+    WORKER_THREADS = get_settings().worker_threads
 
     def __init__(
         self,
@@ -73,17 +73,37 @@ class ReviewPipeline:
         Returns:
             处理结果字典，或 None (无候选规则时)
         """
+        clause_id = clause.clause_id
         try:
+            logger.info(
+                "[诊断-Pipeline] ━━━ 开始处理 clause=%s ━━━", clause_id,
+            )
             # 检索
             candidates = self.retrieval_engine.search(clause, context)
 
             if not candidates:
+                logger.warning(
+                    "[诊断-Pipeline] ⊘ clause=%s 被跳过 (检索返回 0 条候选)",
+                    clause_id,
+                )
                 return {"type": "skip"}
 
             # 判决
             result = self.judgment_engine.evaluate(
                 clause.text, candidates, context
             )
+
+            if result.is_violation:
+                logger.info(
+                    "[诊断-Pipeline] ✓ clause=%s 检测到偏离! rule=%s",
+                    clause_id, result.matched_rule_id,
+                )
+            else:
+                logger.warning(
+                    "[诊断-Pipeline] ✗ clause=%s 未检测到偏离 (thought=%s)",
+                    clause_id,
+                    result.thought[:60].replace("\n", " ") if result.thought else "(空)",
+                )
 
             return {
                 "type": "judged",
@@ -94,9 +114,9 @@ class ReviewPipeline:
         except Exception as e:
             logger.warning(
                 "[Pipeline] 条款处理异常 (clause=%s): %s",
-                getattr(clause, 'clause_id', '?'), e,
+                clause_id, e,
             )
-            return {"type": "error"}
+            return {"type": "error", "clause_id": clause_id, "error": str(e)}
 
     def execute(
         self,
@@ -182,7 +202,16 @@ class ReviewPipeline:
                                 stats.gated_skip += 1
                         elif rtype == "error":
                             with stats_lock:
-                                stats.gated_skip += 1
+                                stats.error_count += 1
+                                stats.errors.append({
+                                    "clause_id": result.get("clause_id", "?"),
+                                    "error": result.get("error", "未知错误"),
+                                })
+                                logger.warning(
+                                    "[Pipeline] 条款处理失败: clause=%s, error=%s",
+                                    result.get("clause_id", "?"),
+                                    result.get("error", "未知错误"),
+                                )
                         elif rtype == "judged":
                             clause = result["clause"]
                             candidates = result["candidates"]
@@ -197,8 +226,8 @@ class ReviewPipeline:
 
                             if judgment.is_violation:
                                 annotation_text = (
-                                    judgment.matched_opinion
-                                    or judgment.thought
+                                    (judgment.matched_opinion or "").strip()
+                                    or (judgment.thought or "").strip()
                                     or "审查意见: 存在偏离"
                                 )
 
@@ -223,8 +252,38 @@ class ReviewPipeline:
                     stats.llm_deviate, stats.gated_skip,
                 )
 
-            # 计算去重统计
-            stats.dedup_removed = stats.rerank_rules - stats.llm_judged
+            # 去重统计: 合并和丢弃分别计数
+            # dedup_merged/dedup_discarded 在 AnnotationEngine 内部计算
+            # 此处通过 all_risks 数量与 llm_deviate 的关系推算
+            # (精确值在 apply_annotations 中更新)
+
+            # ── 诊断汇总 ────────────────────────────────────────
+            logger.info(
+                "[诊断-Pipeline] ═══ 条款处理漏斗汇总 ═══\n"
+                "  总条款数:       %d\n"
+                "  检索命中:       %d (有候选规则)\n"
+                "  检索跳过:       %d (无候选规则)\n"
+                "  LLM 判决:       %d\n"
+                "  检测到偏离:     %d\n"
+                "  错误数:         %d\n"
+                "═══════════════════════════════",
+                stats.total_clauses,
+                stats.recall_hit,
+                stats.gated_skip,
+                stats.llm_judged,
+                stats.llm_deviate,
+                stats.error_count,
+            )
+            if stats.gated_skip > 0:
+                logger.warning(
+                    "[诊断-Pipeline] ⚠ %d 条条款因检索无候选被跳过 — 检查上方 [诊断-检索] 日志定位原因",
+                    stats.gated_skip,
+                )
+            if stats.llm_judged > 0 and stats.llm_deviate == 0:
+                logger.warning(
+                    "[诊断-Pipeline] ⚠ 所有 %d 条经过 LLM 判决的条款均未检测到偏离 — 检查上方 [诊断-判决] 日志定位原因",
+                    stats.llm_judged,
+                )
 
             # ── Step 4: 状态推进 → generating ─────────────────
             if status_callback:
@@ -242,9 +301,11 @@ class ReviewPipeline:
             output_dir.mkdir(parents=True, exist_ok=True)
             output_path = str(output_dir / f"{task_id}_annotated.docx")
 
-            self.annotator_engine.apply_annotations(
+            annotator_stats = self.annotator_engine.apply_annotations(
                 doc_obj, all_risks, output_path
-            )
+            ) or {}
+            stats.dedup_merged = annotator_stats.get("merged", 0)
+            stats.dedup_discarded = annotator_stats.get("discarded", 0)
 
             # ── Step 5b: 生成 JSON 结果文件 ───────────────────
             json_output_path = str(output_dir / f"{task_id}_result.json")
@@ -294,6 +355,7 @@ class ReviewPipeline:
                     }
                     for r in all_risks
                 ],
+                "errors": stats.errors,
                 "elapsed_seconds": round(elapsed, 1),
             }
 
