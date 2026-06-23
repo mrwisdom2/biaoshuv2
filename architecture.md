@@ -10,6 +10,9 @@
 - LLM 判决条款是否违规
 - 在原文档中写入批注（标黄 + 红字意见）
 - 输出批注后的 Word 文档
+- 异步规则管理（增删改、全量同步、一致性修复）
+- 运行时参数动态管理
+- 文档诊断分析
 
 ## 系统边界
 
@@ -20,8 +23,12 @@
 - 混合检索与重排序（Vector + BM25 + CrossEncoder）
 - LLM Prompt 构建与判决（策略模式：技术评审 / 商务评审）
 - Word 文档批注写入（倒序插入防索引漂移）
-- 任务调度与状态机管理
+- 评审任务调度（HTTP dispatch → Worker）
+- 异步任务队列（规则 CRUD、全量同步、一致性修复）
 - 文件上传与 OSS 存储
+- 运行时参数动态管理
+- 文档诊断分析
+- 事件发布（Kafka）
 
 ### 本系统不负责
 
@@ -35,15 +42,34 @@
 ```
 biaoshuv2/
 ├── app/
-│   ├── core/              # 核心层：数据契约、配置、异常、日志
-│   ├── infrastructure/    # 基础设施层：DB、Qdrant、BM25、LLM、OSS、Kafka
-│   ├── engines/           # 引擎层：文档解析、检索、判决、批注
+│   ├── core/              # 核心层：数据契约、配置、异常、日志、参数管理、任务队列
+│   │   ├── config.py            # pydantic-settings 配置
+│   │   ├── constants.py         # 运行时可调常量（元类代理）
+│   │   ├── context.py           # ReviewContext（不可变数据类）
+│   │   ├── exceptions.py        # 分层异常体系
+│   │   ├── logger.py            # 统一日志 + SensitiveFilter
+│   │   ├── parameter_manager.py # 运行时参数管理
+│   │   ├── schemas.py           # Pydantic 数据模型
+│   │   └── task_queue.py        # 异步任务队列服务
+│   ├── infrastructure/    # 基础设施层：DB、Qdrant、BM25、LLM、OSS、Kafka、Redis
+│   │   ├── db/                  # MySQL（pool、dao、async_task_dao）
+│   │   ├── vector/              # Qdrant 向量存储
+│   │   ├── index/               # BM25 索引管理
+│   │   ├── llm/                 # DashScope LLM 客户端
+│   │   ├── messaging/           # Kafka + Redis 消息队列
+│   │   └── storage/             # 阿里云 OSS
+│   ├── engines/           # 引擎层：文档解析、检索、判决、批注、诊断、规则处理
+│   │   ├── document/            # 文档引擎（parser、annotator、comment_builder）
+│   │   ├── retrieval/           # 检索引擎（engine、filters、retriever）
+│   │   ├── judgment/            # 判决引擎（engine、strategies）
+│   │   ├── diagnosis/           # 诊断引擎（pipeline）
+│   │   └── rule_task_handler.py # 异步规则操作处理器
 │   ├── orchestration/     # 编排层：Pipeline 六步流水线
 │   └── api/               # API 层：FastAPI 路由
-├── worker.py              # Worker 进程：任务轮询与执行
+├── worker.py              # Worker 进程：HTTP dispatch + Redis 异步任务消费
 ├── main.py                # FastAPI 应用入口
-├── scripts/               # 辅助脚本：DB 初始化、规则导入、测试工具
-└── tests/                 # 测试：单元 / 功能 / E2E
+├── scripts/               # 辅助脚本：DB 初始化、规则导入、部署、健康检查
+└── tests/                 # 测试：单元 / 功能 / E2E / API
 ```
 
 ### 模块依赖方向（严格单向）
@@ -63,9 +89,13 @@ api/worker → orchestration → engines → infrastructure → core
    ↓
 2. 写入 review_task 表 (status=pending)
    ↓
-3. Worker 轮询抢占 (FOR UPDATE SKIP LOCKED)
+3. API 通过 HTTP POST 分发到 Worker:
+   POST http://{WORKER_HOST}:{WORKER_HTTP_PORT}/tasks/dispatch
+   ├── Worker 背压检查: _BUSY → 429 拒绝
+   ├── 接受: BackgroundTasks 后台线程执行
+   └── 返回: {"status": "accepted", "task_id": "xxx"}
    ↓
-4. Pipeline.execute() 启动六步流水线：
+4. Worker 后台线程执行 Pipeline.execute()：
    ├── Step 1: DocumentEngine.extract_clauses() → List[Clause]
    ├── Step 2: status → retrieving
    ├── Step 3: 分块循环 (CHUNK_SIZE=50)
@@ -77,29 +107,55 @@ api/worker → orchestration → engines → infrastructure → core
    └── Step 6: 聚合 PipelineStats
    ↓
 5. 上传结果到 OSS，更新 task status=completed
+6. (可选) Kafka 发布 task_completed 事件
+```
+
+### 异步任务流转（规则操作）
+
+```
+1. API 接收规则操作请求 (POST /rules/add, /rules/delete, /sync/rules 等)
+   ↓
+2. TaskQueueService.submit_task():
+   ├── 生成 UUID task_id
+   ├── 写入 async_task 表 (status=pending)
+   ├── Redis LPUSH 推入队列
+   └── Redis 写入进度缓存
+   ↓
+3. 立即返回 task_id 给客户端
+   ↓
+4. Worker _rule_task_loop 线程消费:
+   ├── Redis BRPOP 阻塞等待
+   ├── 从 MySQL 读取任务详情
+   ├── RuleTaskHandler.dispatch() 分发处理
+   │   ├── rule_sync / rule_full_sync: 规则同步
+   │   ├── rule_add / rule_update: 三写一致性
+   │   ├── rule_delete / rule_hard_delete: 删除 + 重建
+   │   └── consistency_repair: 一致性修复
+   └── 更新 async_task 状态 (completed/failed)
 ```
 
 ### 规则同步流转
 
 ```
 数据来源:
-  Excel/CSV → scripts/upload_rules.py → MySQL
-  外部业务系统 DB → POST /rules/sync-from-external → MySQL (Replace: 清空 + 全量导入)
+  外部业务系统 DB → POST /rules/full-sync (异步) → Worker → RuleTaskHandler
+  API 批量同步 → POST /sync/rules (异步) → Worker → RuleTaskHandler
 
-同步到向量库:
-  POST /sync/rules → RuleDAO.get_all_rules() → QdrantVectorStore.sync_rules()
-                                             → BM25Manager.full_sync()
+同步到向量库 (由 RuleTaskHandler 执行):
+  RuleDAO.get_all_rules() → QdrantVectorStore.sync_rules()
+                          → BM25Manager.full_sync()
 ```
 
 ## 外部依赖
 
 | 服务 | 用途 | 配置项 |
 |------|------|--------|
-| MySQL (本地) | 规则存储、任务调度、文档元信息 | `db_host`, `db_port`, `db_name` |
+| MySQL (本地) | 规则存储、任务调度、文档元信息、异步任务状态 | `db_host`, `db_port`, `db_name` |
 | MySQL (外部) | 外部业务系统规则源头（只读） | `ext_db_host`, `ext_db_port`, `ext_table_*` |
 | Qdrant | 向量检索（bge-large-zh-v1.5, 1024维） | `qdrant_host`, `qdrant_port` |
 | 阿里云 OSS | 标书源文件下载、批注结果上传 | `oss_endpoint`, `oss_bucket_name` |
-| DashScope API | LLM 判决（qwen-plus） | `llm_api_key`, `llm_model` |
+| DashScope API | LLM 判决（qwen-plus / qwen-flash） | `llm_api_key`, `llm_model` |
+| Redis | Pub/Sub 即时通知 + List 异步任务队列 + 进度缓存 | `redis_host`, `redis_port`, `redis_queue_key` |
 | Kafka | 事件发布（可选） | `kafka_bootstrap_servers` |
 
 ## 关键约束
@@ -159,9 +215,17 @@ Word 文档批注按 `para_idx` 降序插入，防止索引漂移。使用 O(1) 
 ### 8. 错误码规范
 
 - `SystemBaseError`: 系统异常基类
-- `InfrastructureError`: 基础设施层（DB、Qdrant、LLM、OSS）
+- `InfrastructureError`: 基础设施层（DB、Qdrant、LLM、OSS、Messaging）
 - `EngineError`: 引擎层（解析、检索、判决、批注）
 - `PipelineError`: 编排层
+
+### 9. Worker 背压机制 (Backpressure)
+
+Worker 通过 `_BUSY` 标志实现背压：当前有评审任务执行时，HTTP dispatch 端点返回 429 拒绝新请求。
+
+### 10. 运行时参数管理 (Runtime Parameters)
+
+通过 `ParameterManager` + `_ParameterMeta` 元类实现运行时动态调参。`constants.py` 中的 `RetrievalConfig`、`PipelineConfig`、`DocumentConfig` 的属性访问被元类委托给 `ParameterManager`，修改后新请求立即生效，无需重启。
 
 ## 安全与可观测性
 
@@ -179,7 +243,8 @@ _SENSITIVE_PATTERNS = [
 
 ### 任务状态追踪
 
-`review_task` 表记录完整状态机：`pending → processing → retrieving → generating → completed / failed`。
+- **评审任务**: `review_task` 表记录状态机：`pending → processing → retrieving → generating → completed / failed`
+- **异步任务**: `async_task` 表记录状态机：`pending → processing → completed / failed`，支持进度追踪 (progress/total)
 
 ### Pipeline 统计
 

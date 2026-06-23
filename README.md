@@ -138,7 +138,7 @@ docker-compose up -d
 
 ### 7. 访问 API 文档
 
-服务启动后访问：http://localhost:8000/docs
+详见 [API平台接口文档](API平台接口文档.md)
 
 ## API 文档
 
@@ -314,9 +314,13 @@ python scripts/quality_check.py --fix
 - **app/orchestration/**：业务编排层，协调各引擎完成复杂流程
 - **app/core/**：全局配置、常量、异常等公共定义
 
+### 编码契约
+
+详见 [AGENTS.md](AGENTS.md)，定义了本项目的编码规范、架构约束和开发流程要求。
+
 ### 参数调优
 
-系统支持运行时动态调整参数，详见 [参数管理文档](app/api/api-contract.md)：
+系统支持运行时动态调整参数，详见 [参数管理文档](runtime_parameters_guide.md)：
 
 - **检索阈值**：`SIMILARITY_GATE_THRESHOLD`、`CROSS_ENCODER_THRESHOLD`
 - **Top-K 配置**：`HYBRID_SEARCH_TOP_K`、`FINAL_TOP_K`、`MMR_TOP_K`

@@ -4,12 +4,12 @@
 
 ### 概述
 
-用户提交标书文档 → 系统自动解析 → 混合检索规则 → LLM 判决 → 生成批注文档。
+用户提交标书文档 → API 分发到 Worker → 系统自动解析 → 混合检索规则 → LLM 判决 → 生成批注文档。
 
 ### 参与方
 
-- **API** (`app/api/router.py`) — 接收请求、写入任务
-- **Worker** (`worker.py`) — 轮询抢占、执行 Pipeline
+- **API** (`app/api/router.py`) — 接收请求、写入任务、HTTP dispatch 到 Worker
+- **Worker** (`worker.py`) — HTTP 接收任务、执行 Pipeline
 - **Pipeline** (`app/orchestration/pipeline.py`) — 编排六步流水线
 - **四大引擎** — 文档解析、检索、判决、批注
 
@@ -29,14 +29,16 @@
    POST /api/v1/review/submit
    ├── 校验 lib_type 合法性（ReviewContextFactory）
    ├── 生成 task_id (UUID)
-   └── 写入 review_task 表 (status=pending)
+   ├── 写入 review_task 表 (status=pending)
+   └── HTTP POST 分发到 Worker:
+       POST http://{WORKER_HOST}:{WORKER_HTTP_PORT}/tasks/dispatch
+       ├── Worker 背压检查: _BUSY → 返回 429
+       └── Worker 接受 → BackgroundTasks 后台线程执行
    返回: { task_id, status="pending" }
 
-3. Worker 轮询抢占
-   worker.py 每 5s 执行一次
-   ├── ReviewTaskDAO.claim_pending_task()
-   │   ├── SELECT ... FOR UPDATE SKIP LOCKED
-   │   └── UPDATE status='processing'
+3. Worker 后台线程处理
+   _run_pipeline_in_thread(task_id)
+   ├── 从 MySQL 查询任务详情 (ReviewTaskDAO.get_task)
    ├── 创建 ReviewContext（tenant_id → db_table → qdrant_collection）
    └── 调用 Pipeline.execute()
 
@@ -101,7 +103,8 @@
    │
    └── Step 6: 聚合统计
        ├── 构建 PipelineStats
-       └── UPDATE status='completed', stats_json=...
+       ├── UPDATE status='completed', stats_json=...
+       └── (可选) Kafka 发布 task_completed 事件
 
 5. 用户查询结果
    GET /api/v1/review/{task_id}/status
@@ -118,189 +121,151 @@
 - **LLM 调用失败**: tenacity 重试 3 次（2s 间隔），最终失败则跳过该条款
 - **Qdrant 检索失败**: 捕获 `VectorStoreError`，跳过该条款，继续处理下一个
 - **Pipeline 顶层兜底**: 任何未捕获异常 → status=failed + error_message
+- **Worker 繁忙**: HTTP dispatch 返回 429，客户端可重试
 
 ---
 
-## 流程二：规则同步（全量）
+## 流程二：规则同步（异步任务模式）
 
 ### 概述
 
-从 MySQL 规则表全量读取 → 同步到 Qdrant（向量化）→ 同步到 BM25（分词）。
+API 提交同步任务到异步队列 → Worker 消费执行 → 从 MySQL 读取规则 → 同步到 Qdrant + BM25。
 
 ### 触发方式
 
-1. **API 触发**: `POST /api/v1/sync/rules`
-2. **CLI 触发**: `python scripts/sync_rules_cli.py --type technical`
+1. **API 触发**: `POST /api/v1/sync/rules`（异步）
+2. **API 触发**: `POST /api/v1/rules/full-sync`（外部数据库全量同步，异步）
 
 ### 流程步骤
 
 ```
-1. 校验 lib_type
-   ReviewContextFactory.create(lib_type)
-   └── 确定 db_table / qdrant_collection / bm25_index_key / stopwords_path
+1. API 提交异步任务
+   TaskQueueService.submit_task(task_type="rule_sync", params={lib_type})
+   ├── 生成 UUID task_id
+   ├── 写入 async_task 表 (status=pending)
+   ├── Redis LPUSH 推入队列
+   └── Redis 写入进度缓存
+   返回: { task_id, status="pending" }
 
-2. 从 MySQL 全量读取
-   RuleDAO.get_all_rules(db_table)
-   └── SELECT * FROM {table_name} WHERE is_active = 1
-   输出: List[规则字典]
+2. Worker _rule_task_loop 消费
+   ├── Redis BRPOP 阻塞等待
+   ├── 从 MySQL 读取任务详情
+   └── RuleTaskHandler.dispatch(task_id, task)
 
-3. 同步到 Qdrant
-   QdrantVectorStore.sync_rules(collection_name, rules)
-   ├── ensure_collection() — 确保 Collection 存在
-   ├── 提取文本: rule_content（fallback: standard_opinion / rectification_guidance）
-   ├── encode(texts) — 本地 sentence-transformers 编码
-   ├── 构建 points: { id, vector, payload }
-   │   └── payload 基础字段: rule_id, rule_content, standard_opinion, keywords
-   │       可选字段（非空时写入）: synonyms, category, rectification_guidance
-   └── upsert(points) — 分批写入（每批 100 条）
-   输出: qdrant_count
+3. RuleTaskHandler 执行同步
+   ├── 校验 lib_type
+   ├── ReviewContextFactory.create(lib_type)
+   ├── 从 MySQL 全量读取: RuleDAO.get_all_rules(db_table)
+   ├── 同步到 Qdrant: QdrantVectorStore.sync_rules()
+   │   ├── ensure_collection()
+   │   ├── encode(texts) — 本地 sentence-transformers 编码
+   │   └── upsert(points) — 分批 100 条
+   ├── 同步到 BM25: BM25Manager.full_sync()
+   │   ├── 获取 filelock
+   │   ├── jieba.lcut + 停用词过滤
+   │   ├── BM25Okapi 构建索引
+   │   └── 缓存到 local_storage/bm25_cache/
+   └── 更新 async_task 状态 (completed)
 
-4. 同步到 BM25
-   BM25Manager.full_sync(bm25_index_key, rules, stopwords_path)
-   ├── 获取 filelock（跨进程保护）
-   ├── 加载停用词表
-   ├── FOR each rule:
-   │   ├── 拼接文本: rule_content + standard_opinion + keywords + synonyms
-   │   ├── jieba.lcut(text) — 分词
-   │   └── 停用词过滤
-   ├── BM25Okapi(tokenized_corpus) — 构建索引
-   ├── 缓存到磁盘: local_storage/bm25_cache/{index_key}.pkl
-   └── 释放 filelock
-   输出: bm25_count
-
-5. 返回同步结果
-   {
-     "status": "success",
-     "rule_count": 120,
-     "qdrant_count": 118,
-     "bm25_count": 115
-   }
+4. 查询任务进度
+   GET /api/v1/tasks/{task_id}/status
+   返回: { status="completed", progress=120, total=120, result={...} }
 ```
 
 ### 降级策略
 
-- **Qdrant 同步失败**: 记录 ERROR 日志，不阻断 BM25 同步，响应中 `qdrant_count=0`
-- **BM25 同步失败**: 记录 ERROR 日志，不阻断 Qdrant 同步，响应中 `bm25_count=0`
+- **Qdrant 同步失败**: 记录 ERROR 日志，不阻断 BM25 同步
+- **BM25 同步失败**: 记录 ERROR 日志，不阻断 Qdrant 同步
 
 ---
 
-## 流程三：外部数据库同步（Replace 策略）
+## 流程三：外部数据库同步（Replace 策略，异步）
 
 ### 概述
 
-从外部业务系统数据库拉取规则，采用 Replace 策略：先清空本地表，再全量导入。手动通过 API 触发。
+从外部业务系统数据库拉取规则，采用 Replace 策略：先清空本地表，再全量导入。通过异步任务队列执行。
 
 ### 触发方式
 
-**API 触发**: `POST /api/v1/rules/sync-from-external`
+**API 触发**: `POST /api/v1/rules/full-sync`（异步）
 
 ### 流程步骤
 
 ```
-1. 校验 lib_type
-   ReviewContextFactory.create(lib_type)
-   └── 确定本地 db_table / qdrant_collection / bm25_index_key
+1. API 提交异步任务
+   TaskQueueService.submit_task(task_type="rule_full_sync", params={lib_type})
+   返回: { task_id }
 
-2. 获取外部表名
-   从 .env 读取 EXT_TABLE_<TYPE>（如 EXT_TABLE_TECHNICAL）
-   └── 未配置则返回 400
+2. Worker 消费 → RuleTaskHandler.dispatch()
 
-3. 从外部数据库读取
-   ExternalRuleDAO.get_all_rules(ext_table)
-   └── 使用 ExternalConnectionPool（独立连接池）
-   输出: List[规则字典]（字段名与内部一致，无需映射）
+3. 执行全量同步
+   ├── 从外部数据库读取: ExternalRuleDAO.get_all_rules(ext_table)
+   ├── MySQL 事务: DELETE + INSERT（Replace 策略）
+   ├── 全量同步 Qdrant + 重建 BM25
+   └── 更新 async_task 状态
 
-4. 清空本地表
-   DELETE FROM {local_table}
-   └── 物理清空所有数据
-
-5. 批量写入本地表
-   INSERT INTO {local_table} ...
-   └── 逐条插入
-
-6. 全量同步 Qdrant + 重建 BM25
-   QdrantVectorStore.sync_rules() + BM25Manager.full_sync()
-
-7. 返回同步结果
-   {
-     "status": "success",
-     "external_count": 120,
-     "local_count": 120,
-     "qdrant_count": 118,
-     "bm25_count": 115
-   }
+4. 降级策略
+   ├── 外部数据库连接失败: 任务标记 failed，不影响本地数据
+   └── INSERT 失败: 事务回滚 DELETE
 ```
-
-### 降级策略
-
-- **外部数据库连接失败**: 返回 failed 状态，不影响本地数据
-- **批量写入失败**: 返回失败信息，已写入条数
 
 ---
 
-## 流程四：规则增量操作（增/删/改）
+## 流程四：规则增量操作（异步任务模式）
 
 ### 概述
 
-单条规则的 CRUD 操作，保证 MySQL + Qdrant + BM25 三写一致性。
+规则的增删改操作通过异步任务队列执行，保证 MySQL + Qdrant + BM25 三写一致性。
 
-### 3.1 新增规则
-
-```
-POST /api/v1/rules/add
-├── 校验 lib_type
-├── 检查 rule_id 是否已存在（409 Conflict）
-├── MySQL: RuleDAO.insert_rule() → mysql_id
-├── Qdrant: QdrantVectorStore.upsert_single(point_id=mysql_id, rule)
-│   ├── encode([rule_content])
-│   └── upsert([{ id, vector, payload }])
-├── BM25: 从 MySQL 全量重建（_rebuild_bm25）
-└── 返回: { mysql_id, qdrant_synced, bm25_synced }
-```
-
-### 3.2 删除规则（软删除）
+### 4.1 新增规则
 
 ```
-POST /api/v1/rules/delete
-├── 校验 lib_type
-├── 检查 rule_id 是否存在（404 Not Found）
-├── MySQL: RuleDAO.delete_rule() → UPDATE is_active=0（软删除，数据保留）
-├── Qdrant: QdrantVectorStore.delete_by_rule_id()
-│   ├── scroll(filter=rule_id) → 查找 point_id
-│   └── delete(points_selector=[point_id])
-├── BM25: 从 MySQL 全量重建
-└── 返回: { results[], bm25_synced }
+POST /api/v1/rules/add (异步)
+├── TaskQueueService.submit_task(task_type="rule_add", params={lib_type, rules})
+└── Worker → RuleTaskHandler:
+    ├── MySQL: RuleDAO.insert_rule() → mysql_id
+    ├── Qdrant: QdrantVectorStore.upsert_single()
+    ├── BM25: 从 MySQL 全量重建
+    └── 更新 async_task (completed, result={mysql_id, qdrant_synced, bm25_synced})
 ```
 
-### 3.3 物理删除规则
+### 4.2 删除规则（软删除）
 
 ```
-POST /api/v1/rules/hard-delete
-├── 校验 lib_type
-├── 检查 rule_id 是否存在（不存在则标记 skipped）
-├── MySQL: RuleDAO.hard_delete_rule() → DELETE FROM（数据彻底移除，不可恢复）
-├── Qdrant: QdrantVectorStore.delete_by_rule_id()
-├── BM25: 从 MySQL 全量重建
-└── 返回: { results[], bm25_synced }
+POST /api/v1/rules/delete (异步)
+├── TaskQueueService.submit_task(task_type="rule_delete", params={lib_type, rule_ids})
+└── Worker → RuleTaskHandler:
+    ├── MySQL: RuleDAO.delete_rule() → UPDATE is_active=0
+    ├── Qdrant: QdrantVectorStore.delete_by_rule_id()
+    ├── BM25: 从 MySQL 全量重建
+    └── 更新 async_task (completed)
 ```
 
-### 3.4 更新规则
+### 4.3 物理删除规则
 
 ```
-POST /api/v1/rules/update
-├── 校验 lib_type
-├── 检查 rule_id 是否存在（404 Not Found）
-├── 提取非空更新字段（400 无字段）
-├── MySQL: RuleDAO.update_rule(rule_id, update_fields)
-├── Qdrant: QdrantVectorStore.upsert_single()
-│   ├── get_point_id_by_rule_id() → 查找现有 point_id
-│   ├── 重新读取 MySQL 获取完整规则
-│   └── upsert_single(point_id, full_rule)
-├── BM25: 从 MySQL 全量重建
-└── 返回: { qdrant_synced, bm25_synced }
+POST /api/v1/rules/hard-delete (异步)
+├── TaskQueueService.submit_task(task_type="rule_hard_delete", params={...})
+└── Worker → RuleTaskHandler:
+    ├── MySQL: DELETE FROM（数据彻底移除）
+    ├── Qdrant: delete_by_rule_id()
+    ├── BM25: 全量重建
+    └── 更新 async_task (completed)
 ```
 
-### 3.5 查询规则
+### 4.4 更新规则
+
+```
+POST /api/v1/rules/update (异步)
+├── TaskQueueService.submit_task(task_type="rule_update", params={...})
+└── Worker → RuleTaskHandler:
+    ├── MySQL: RuleDAO.update_rule()
+    ├── Qdrant: upsert_single()（重新编码）
+    ├── BM25: 全量重建
+    └── 更新 async_task (completed)
+```
+
+### 4.5 查询规则（同步）
 
 ```
 GET /api/v1/rules/query?lib_type=technical&rule_id=TECH-001
@@ -316,59 +281,68 @@ GET /api/v1/rules/query?lib_type=technical&rule_id=TECH-001
 
 1. **MySQL 优先**: 先写 MySQL，再同步 Qdrant/BM25
 2. **降级容错**: Qdrant/BM25 失败不阻断 MySQL 写入
-3. **状态标识**: 响应中 `bm25_synced` 标识实际状态
-4. **BM25 重建策略**: 单条变更后从 MySQL 活跃规则全量重建（简单可靠）
+3. **状态标识**: 结果中 `qdrant_synced` / `bm25_synced` 标识实际状态
+4. **BM25 重建策略**: 单条变更后从 MySQL 活跃规则全量重建
 
 ---
 
-## 流程五：Worker 任务调度
+## 流程五：Worker 任务调度（双模式）
 
 ### 概述
 
-多 Worker 并发轮询，通过悲观锁抢占任务，保证同一任务只被一个 Worker 处理。
+Worker 是独立的 FastAPI HTTP 服务进程（端口 8002），同时运行两条任务处理链路：
 
-### 流程步骤
+1. **HTTP dispatch 链路**: API 通过 `POST /tasks/dispatch` 直接分发评审/诊断任务
+2. **Redis 队列链路**: 独立线程通过 `BRPOP` 消费规则操作异步任务
+
+### 启动流程
 
 ```
 1. Worker 启动
-   worker.py
-   ├── 初始化 ConnectionPool
-   ├── 初始化 ReviewPipeline（注入四大引擎）
-   └── 进入轮询循环
+   python worker.py
+   ├── 初始化基础设施（LLM、Qdrant、BM25、OSS、Kafka、Redis）
+   ├── 初始化四大引擎 + ReviewPipeline + DiagnosisPipeline
+   ├── 初始化 RuleTaskHandler
+   ├── 启动 FastAPI HTTP 服务（守护线程，端口 8002）
+   ├── 启动规则任务处理线程（_rule_task_loop）
+   └── 主线程进入心跳保活循环
 
-2. 轮询抢占（每 5s）
-   ReviewTaskDAO.claim_pending_task()
-   ├── BEGIN TRANSACTION
-   ├── SELECT ... WHERE status='pending'
-   │   ORDER BY created_at ASC
-   │   LIMIT 1
-   │   FOR UPDATE SKIP LOCKED  ← 多 Worker 安全
-   ├── IF task is None: COMMIT, 返回 None
-   ├── UPDATE status='processing'
-   └── COMMIT
-   输出: task 字典
+2. HTTP dispatch 端点
+   POST /tasks/dispatch { task_id: "xxx" }
+   ├── 背压检查: _BUSY → 429 拒绝
+   ├── _BUSY = True
+   ├── BackgroundTasks.add_task(_run_pipeline_in_thread)
+   └── 返回: { status: "accepted", task_id: "xxx" }
 
-3. 执行 Pipeline
-   ├── 创建 ReviewContext
-   ├── 从 OSS 下载文档到 local_storage/
-   ├── Pipeline.execute(task_id, document_id, file_path, context)
-   ├── 上传结果到 OSS
-   └── UPDATE status='completed', result_oss_key=...
+3. 后台线程执行
+   _run_pipeline_in_thread(task_id)
+   ├── 从 MySQL 查询任务详情
+   ├── IF task_type == "diagnosis":
+   │   └── _process_diagnosis_task()
+   ├── ELSE:
+   │   └── _process_task()（评审流程）
+   └── finally: _BUSY = False
 
-4. 异常处理
-   ├── 捕获 PipelineError / InfrastructureError
-   ├── UPDATE status='failed', error_message=...
-   └── 记录 ERROR 日志
+4. 规则任务处理循环（独立线程）
+   _rule_task_loop()
+   ├── WHILE running:
+   │   ├── Redis BRPOP (timeout=3s)
+   │   ├── IF task_id is None: continue
+   │   ├── 从 MySQL 读取 async_task
+   │   ├── RuleTaskHandler.dispatch(task_id, task)
+   │   └── 更新 async_task 状态
+   └── 退出时记录日志
 
-5. 继续轮询
-   sleep(worker_polling_interval)
+5. 心跳保活
+   ├── 每 30s 写入 /tmp/worker_heartbeat
+   ├── 健康检查: GET /health → {"status": "ok"}
+   └── 探针脚本: scripts/worker_healthcheck.py (超时 300s)
 ```
 
-### 多 Worker 安全
+### 背压机制
 
-- **FOR UPDATE SKIP LOCKED**: MySQL 8.0+ 特性，跳过已被其他事务锁定的行
-- **无长事务**: Pipeline 执行期间不持有 DB 连接
-- **幂等性**: 同一 task_id 不会被重复处理（status 状态机保护）
+- **HTTP dispatch**: Worker 当前有评审任务执行时，`_BUSY=True`，返回 429
+- **规则任务**: 串行消费（单线程 BRPOP），自然限流
 
 ---
 
@@ -488,3 +462,154 @@ GET /api/v1/rules/query?lib_type=technical&rule_id=TECH-001
 插入第 2 段后 → 原文档变为 4 段（0, 1, 2, 批注）
 插入第 1 段后 → 目标索引 1 仍指向原来的第 1 段 ✅
 ```
+
+---
+
+## 流程八：诊断分析
+
+### 概述
+
+独立的诊断管线，复用评审引擎实例，用于文档质量分析和规则匹配验证。
+
+### 触发方式
+
+**API 触发**: `POST /api/v1/diagnosis/submit`（异步）
+
+### 流程步骤
+
+```
+1. API 接收诊断请求
+   ├── 校验 lib_type
+   ├── 写入 review_task 表 (task_type="diagnosis", status=pending)
+   └── HTTP dispatch 到 Worker
+
+2. Worker 后台线程
+   _process_diagnosis_task(task_id, document_id, lib_type, task)
+   ├── 创建 ReviewContext
+   ├── 从 OSS 下载文档
+   ├── DiagnosisPipeline.execute()
+   │   ├── 文档解析（复用 DocumentEngine）
+   │   ├── 混合检索（复用 HybridRetriever）
+   │   ├── 判决分析（复用 JudgmentEngine）
+   │   └── 生成诊断报告
+   ├── 上传报告到 OSS
+   └── 更新 task status=completed
+
+3. 查询诊断报告
+   GET /api/v1/diagnosis/{task_id}/report
+   返回: { status="completed", report_url="..." }
+```
+
+---
+
+## 流程九：运行时参数管理
+
+### 概述
+
+通过 `ParameterManager` + `_ParameterMeta` 元类实现运行时动态调参，修改后新请求立即生效。
+
+### 架构
+
+```
+constants.py 中的可调常量类:
+
+  class RetrievalConfig(metaclass=_ParameterMeta):
+      SIMILARITY_GATE_THRESHOLD = ...
+      CROSS_ENCODER_THRESHOLD = ...
+      ...
+
+  _ParameterMeta.__getattr__ → ParameterManager.get(name) → 运行时值
+
+  API PUT /config/parameters → ParameterManager.set(name, value) → 更新内存 + MySQL
+```
+
+### API 操作
+
+```
+GET /api/v1/config/parameters
+├── ParameterManager.get_all()
+└── 返回: { parameters: [{name, value, default, description}, ...] }
+
+PUT /api/v1/config/parameters
+├── 校验参数名和值
+├── ParameterManager.batch_update(updates)
+│   ├── 更新内存字典
+│   └── 持久化到 MySQL（可选）
+└── 返回: { updated: [...], failed: [...] }
+
+POST /api/v1/config/parameters/reset
+├── ParameterManager.reset_all()
+└── 返回: { reset_count: N }
+```
+
+### 可调参数分类
+
+- **检索参数** (`RetrievalConfig`): 阈值、Top-K、MMR λ
+- **管线参数** (`PipelineConfig`): CHUNK_SIZE、并发数
+- **文档参数** (`DocumentConfig`): 分块长度、重叠、表格深度
+
+---
+
+## 流程十：异步任务队列生命周期
+
+### 概述
+
+异步任务从提交到完成的完整生命周期，连接 API 和 Worker。
+
+### 参与方
+
+- **TaskQueueService** (`app/core/task_queue.py`) — API 端提交和查询
+- **AsyncTaskDAO** (`app/infrastructure/db/async_task_dao.py`) — MySQL 持久化
+- **RedisManager** (`app/infrastructure/messaging/redis_manager.py`) — 队列 + 进度缓存
+- **RuleTaskHandler** (`app/engines/rule_task_handler.py`) — Worker 端执行
+
+### 生命周期
+
+```
+提交阶段 (API):
+  1. TaskQueueService.submit_task(task_type, params, total)
+     ├── 生成 UUID task_id
+     ├── AsyncTaskDAO.create() → MySQL INSERT (status=pending)
+     ├── RedisManager.enqueue(queue_key, task_id) → LPUSH
+     └── RedisManager.set_task_progress() → 进度缓存
+
+消费阶段 (Worker):
+  2. _rule_task_loop 线程
+     ├── RedisManager.dequeue(queue_key, timeout=3s) → BRPOP
+     ├── AsyncTaskDAO.get_by_task_id() → MySQL SELECT
+     ├── AsyncTaskDAO.update_status(processing) → MySQL UPDATE
+     └── RuleTaskHandler.dispatch(task_id, task)
+
+执行阶段 (RuleTaskHandler):
+  3. dispatch() 根据 task_type 分发
+     ├── rule_sync → 增量同步
+     ├── rule_full_sync → 全量同步（Replace）
+     ├── rule_add → 批量新增（三写）
+     ├── rule_update → 批量更新（三写）
+     ├── rule_delete → 批量软删除（三写）
+     ├── rule_hard_delete → 批量物理删除（三写）
+     └── consistency_repair → 一致性修复
+
+完成阶段:
+  4. RuleTaskHandler 更新结果
+     ├── AsyncTaskDAO.update_status(completed, result=...) → MySQL
+     └── RedisManager.set_task_progress() → 更新缓存
+
+查询阶段 (API):
+  5. TaskQueueService.get_task_status(task_id)
+     ├── 优先查 Redis 缓存（终态: completed/failed）
+     ├── 回退到 MySQL（处理中: pending/processing）
+     └── 返回: { task_id, status, progress, total, progress_percent, result/error }
+```
+
+### 任务类型
+
+| task_type | 说明 | 三写一致性 |
+|-----------|------|-----------|
+| `rule_sync` | 外部数据库增量同步 | ✅ |
+| `rule_full_sync` | 外部数据库全量同步（Replace） | ✅ |
+| `rule_add` | 批量新增规则 | ✅ |
+| `rule_update` | 批量更新规则 | ✅ |
+| `rule_delete` | 批量软删除规则 | ✅ |
+| `rule_hard_delete` | 批量物理删除规则 | ✅ |
+| `consistency_repair` | MySQL vs Qdrant 一致性修复 | ✅ |
